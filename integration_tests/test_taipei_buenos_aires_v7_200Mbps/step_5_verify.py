@@ -1,4 +1,4 @@
-"""確認三組輸出、相同的排程式 GSL loss、V7 決策 log 與比較圖。"""
+"""確認四組輸出、相同的排程式 GSL loss、V7 / V7+A/B 決策 log、比較圖與摘要。"""
 
 import csv
 from pathlib import Path
@@ -215,9 +215,19 @@ for run in runs:
             raise ValueError("V7 active run never applied random-loss assistance")
         if "HarpV6Decision" not in console:
             raise ValueError("V7 run did not retain the HARP 6.0 decision path")
+        path_resets = "HarpV7Estimator event=PATH_RESET" in console
+        retained_counting = "HarpV7LossHistory" in console
+        if run["v7_ml_hygiene"]:
+            if not path_resets:
+                raise ValueError("V7 + A/B never reset its estimator on a HARP signal")
+            if not retained_counting:
+                raise ValueError("V7 + A/B did not log loss_history accounting")
+        elif path_resets:
+            raise ValueError("Plain V7 must not reset its estimator (B must be off)")
 
 if len(set(random_profiles)) != 1:
-    raise ValueError("CUBIC/V6/V7 random-loss profiles differ")
+    raise ValueError("CUBIC/V6/V7/V7+A/B random-loss profiles differ")
+require("temp/pdf/comparison/v7_ab_summary.csv")
 
 for name in ("cwnd", "progress", "rate", "rtt"):
     require("temp/pdf/comparison/comparison_" + name + ".pdf")

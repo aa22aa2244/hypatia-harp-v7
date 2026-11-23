@@ -1,4 +1,4 @@
-"""Taipei→Buenos Aires 200 Mbps：比較 CUBIC、HARP 6.0 與 HARP 7.0。"""
+"""Taipei→Buenos Aires 200 Mbps：比較 CUBIC、HARP 6.0、HARP 7.0 與 HARP 7.0 + A/B。"""
 
 # 每 100 ms 重新計算衛星 forwarding state。
 dynamic_state_update_interval_ms = 100
@@ -39,16 +39,33 @@ full_satellite_network_isls = (
     "taipei_buenos_aires_algorithm_free_one_only_over_isls"
 )
 
+# variant 區分同一 TCP 類別的不同設定：
+#   v7     = 原始 V7（A/B 明確關閉）
+#   v7_ab  = V7 + (A) loss_history 只計 V6 normal loss
+#              + (B) 收到 HARP 訊號時重設 v2-A path estimator
 chosen_pairs = [
-    ("starlink_550_taipei_buenos_aires_cubic", 1584, 1585, "TcpCubic"),
-    ("starlink_550_taipei_buenos_aires_harp_cubic_v6", 1584, 1585, "TcpHarpCubicV6"),
-    ("starlink_550_taipei_buenos_aires_harp_cubic_v7", 1584, 1585, "TcpHarpCubicV7"),
+    ("starlink_550_taipei_buenos_aires_cubic", 1584, 1585, "TcpCubic", "cubic"),
+    ("starlink_550_taipei_buenos_aires_harp_cubic_v6", 1584, 1585, "TcpHarpCubicV6", "v6"),
+    ("starlink_550_taipei_buenos_aires_harp_cubic_v7", 1584, 1585, "TcpHarpCubicV7", "v7"),
+    (
+        "starlink_550_taipei_buenos_aires_harp_cubic_v7_ab",
+        1584,
+        1585,
+        "TcpHarpCubicV7",
+        "v7_ab",
+    ),
 ]
+variant_labels = {
+    "cubic": "TCP CUBIC",
+    "v6": "HARP-Cubic 6.0",
+    "v7": "HARP-Cubic 7.0",
+    "v7_ab": "HARP-Cubic 7.0 + A/B",
+}
 
 
 def get_tcp_run_list():
     runs = []
-    for prefix, from_id, to_id, tcp_type in chosen_pairs:
+    for prefix, from_id, to_id, tcp_type, variant in chosen_pairs:
         runs.append(
             {
                 "name": (
@@ -69,6 +86,8 @@ def get_tcp_run_list():
                 "from_id": from_id,
                 "to_id": to_id,
                 "tcp_socket_type": tcp_type,
+                "variant": variant,
+                "v7_ml_hygiene": variant == "v7_ab",
                 "tcp_initial_slow_start_threshold_byte": (
                     tcp_initial_slow_start_threshold_byte
                 ),

@@ -1,4 +1,4 @@
-"""把 CUBIC、HARP 6.0 與 HARP 7.0 疊在同一張圖。"""
+"""把 CUBIC、HARP 6.0、HARP 7.0 與 HARP 7.0 + A/B 疊在同一張圖。"""
 
 import os
 import subprocess
@@ -26,11 +26,12 @@ def quote(value):
     return value.replace("\\", "\\\\").replace("'", "\\'")
 
 
-def generate_plot(data_dirs, output_file, ylabel, expression):
-    colors = ("#1f77b4", "#d62728", "#9467bd")
-    labels = ("TCP CUBIC", "HARP-Cubic 6.0", "HARP-Cubic 7.0")
+COLORS = ("#1f77b4", "#d62728", "#9467bd", "#2ca02c", "#ff7f0e")
+
+
+def generate_plot(data_files, labels, output_file, ylabel, expression):
     plots = []
-    for data_dir, color, label in zip(data_dirs, colors, labels):
+    for data_dir, color, label in zip(data_files, COLORS, labels):
         plots.append(
             "'%s' using ($2 / 1000000000.0):%s with lines linewidth 1.5 "
             "linecolor rgb '%s' title '%s'"
@@ -41,7 +42,7 @@ def generate_plot(data_dirs, output_file, ylabel, expression):
         [
             "set terminal pdfcairo enhanced color size 10,5.5",
             "set output '%s'" % quote(output_file),
-            "set title 'TCP CUBIC vs HARP-Cubic 6.0 vs 7.0 (ISL 200 Mbps, DATA loss 0.5%)'",
+            "set title 'TCP CUBIC vs HARP-Cubic 6.0 / 7.0 / 7.0 + A/B (ISL 200 Mbps, GSL loss 0.5%)'",
             "set xlabel 'Simulation time (s)'",
             "set ylabel '%s'" % ylabel,
             "set datafile separator ','",
@@ -54,17 +55,25 @@ def generate_plot(data_dirs, output_file, ylabel, expression):
 
 
 def main():
-    if len(sys.argv) != 5:
+    if not 3 <= len(sys.argv) <= 2 + len(COLORS):
         raise SystemExit(
-            "Usage: plot_harp_comparison.py CUBIC_DIR V6_DIR V7_DIR OUTPUT_DIR"
+            "Usage: plot_harp_comparison.py OUTPUT_DIR DATA_DIR=LABEL [DATA_DIR=LABEL ...]"
         )
 
-    input_dirs = sys.argv[1:4]
-    output_dir = sys.argv[4]
+    output_dir = sys.argv[1]
+    input_dirs = []
+    labels = []
+    for item in sys.argv[2:]:
+        path, separator, label = item.partition("=")
+        if not separator or not label:
+            raise SystemExit("Each input must be DATA_DIR=LABEL: " + item)
+        input_dirs.append(path)
+        labels.append(label)
     os.makedirs(output_dir, exist_ok=True)
     for filename, output_name, ylabel, expression in PLOTS:
         generate_plot(
             [os.path.join(path, filename) for path in input_dirs],
+            labels,
             os.path.join(output_dir, output_name),
             ylabel,
             expression,

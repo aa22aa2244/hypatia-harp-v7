@@ -1,8 +1,8 @@
-"""從三組 ns-3 log 產生 CSV、單組圖與比較圖。"""
+"""從四組 ns-3 log 產生 CSV、單組圖、比較圖與 V7 A/B 決策摘要。"""
 
 import exputil
 
-from run_list import get_tcp_run_list
+from run_list import get_tcp_run_list, variant_labels
 
 local_shell = exputil.LocalShell()
 local_shell.remove_force_recursive("temp/pdf")
@@ -26,14 +26,16 @@ for run in runs:
         output_redirect=exputil.OutputRedirect.CONSOLE,
     )
 
-by_type = {run["tcp_socket_type"]: run for run in runs}
 local_shell.make_full_dir("temp/pdf/comparison")
 local_shell.perfect_exec(
-    "python3 plot_harp_comparison.py "
+    "python3 plot_harp_comparison.py temp/pdf/comparison "
     + " ".join(
-        "temp/data/" + by_type[tcp_type]["name"]
-        for tcp_type in ("TcpCubic", "TcpHarpCubicV6", "TcpHarpCubicV7")
-    )
-    + " temp/pdf/comparison",
+        "temp/data/" + run["name"] + "=" + "'" + variant_labels[run["variant"]] + "'"
+        for run in runs
+    ),
+    output_redirect=exputil.OutputRedirect.CONSOLE,
+)
+local_shell.perfect_exec(
+    "python3 compare_v7_ab.py",
     output_redirect=exputil.OutputRedirect.CONSOLE,
 )

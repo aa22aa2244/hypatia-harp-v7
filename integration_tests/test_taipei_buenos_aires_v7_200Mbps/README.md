@@ -6,8 +6,16 @@
 - `TcpCubic`
 - `TcpHarpCubicV6`
 - `TcpHarpCubicV7`
+- `TcpHarpCubicV7` + A/B（variant `v7_ab`）
 
-DATA flow 是 ground station `1584 → 1585`。三組 TCP 都啟用相同的 on-wire HARP
+兩組 V7 只差兩個 feature-hygiene 開關，原始 V7 明確設為 `false`：
+
+- (A) `ExcludeHarpRecoveriesFromLossHistory`：`loss_history` 只計 V6 normal loss，
+  late HARP signal 改判的 Recovery 會被扣回。
+- (B) `ResetEstimatorOnHarpSignal`：收到新的 HARP DATA/ACK epoch 時清除 min-RTT 與
+  delivery-rate history、丟棄跨越換手的 interval，並重新 warm-up。
+
+DATA flow 是 ground station `1584 → 1585`。四組 run 都啟用相同的 on-wire HARP
 mark/echo plumbing，使封包格式與額外負擔一致；`TcpCubic` 不使用 HARP 訊號改變
 Recovery，V6/V7 才會執行 HARP policy。V7 只在 V6 已判定為 normal loss 的路徑上
 使用 sender-only ML。
@@ -51,7 +59,7 @@ bash hypatia_build.sh
 
 ## 快速驗證
 
-先驗證三組設定、loss schedule、endpoint 與 handover guard；這一步不產生
+先驗證四組設定、loss schedule、endpoint 與 handover guard；這一步不產生
 forwarding state，也不執行 ns-3：
 
 ```bash
@@ -78,7 +86,7 @@ cd ../../integration_tests/test_taipei_buenos_aires_v7_200Mbps
 ./run_test.sh
 ```
 
-`run_test.sh` 會依序驗證設定、產生或重用 forwarding state、產生三組 run、執行
+`run_test.sh` 會依序驗證設定、產生或重用 forwarding state、產生四組 run、執行
 模擬、畫圖並執行 `step_5_verify.py`。若相容的 V6/V5 forwarding state 已存在，
 會以 hard link 重用；否則第一步最多使用 14 個 worker 產生 state。模擬最多同時執行
 兩個 ns-3 process。
@@ -94,9 +102,13 @@ cd ../../integration_tests/test_taipei_buenos_aires_v7_200Mbps
 - `temp/runs/<run>/logs_ns3/console.txt`：ns-3 與 HARP/ML decision log
 - `temp/runs/<run>/logs_ns3/gsl_random_loss_drops.csv`：實際 scheduled GSL drop
 - `temp/data/<run>/tcp_flow_0_*.csv`：cwnd、progress、rate、RTT
-- `temp/pdf/comparison/comparison_*.pdf`：三組疊圖
+- `temp/pdf/comparison/comparison_*.pdf`：四組疊圖
+- `temp/pdf/comparison/v7_ab_summary.csv`：吞吐量，以及 V7 / V7 + A/B 的 ML 決策數、
+  assist 數、落在 GSL loss 視窗（含 1 s 偵測 slack）內外的 assist 數、estimator
+  reset 與 retract 次數。視窗外的 `assists_outside` 是「非隨機丟包被當成隨機丟包」的
+  時間歸因近似值，不是逐封包 ground truth。
 
-`step_5_verify.py` 會確認三組 random-loss 設定與 schedule 完全一致、drop 位於合法
+`step_5_verify.py` 會確認四組 random-loss 設定與 schedule 完全一致、drop 位於合法
 window、必要 CSV/PDF 存在，以及 V7 console 內同時有 `HarpV6Decision`、完成 warm-up
 的 `HarpV7MlDecision` 和至少一次 `assisted=1`。這些條件證明實驗路徑有執行，
 不等同於證明每一個 Recovery 的物理根因。

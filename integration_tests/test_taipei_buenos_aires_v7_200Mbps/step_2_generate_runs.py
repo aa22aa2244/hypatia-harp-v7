@@ -1,4 +1,4 @@
-"""依 run_list.py 產生 CUBIC、HARP 6.0 與 HARP 7.0 的 ns-3 run 設定。"""
+"""依 run_list.py 產生 CUBIC、HARP 6.0、HARP 7.0 與 HARP 7.0 + A/B 的 ns-3 run 設定。"""
 
 import exputil
 
@@ -70,4 +70,4 @@ for run in get_tcp_run_list():
         "templates/template_gsl_random_loss_schedule.csv", random_loss_schedule
     )
 
-print("Success: generated CUBIC, HARP 6.0 and HARP 7.0 ns-3 runs")
+print("Success: generated CUBIC, HARP 6.0, HARP 7.0 and HARP 7.0 + A/B ns-3 runs")

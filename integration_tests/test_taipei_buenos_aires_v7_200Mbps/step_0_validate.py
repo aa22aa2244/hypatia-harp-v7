@@ -9,10 +9,16 @@ from run_list import get_tcp_run_list
 
 test_dir = Path(__file__).resolve().parent
 runs = get_tcp_run_list()
-expected_types = ["TcpCubic", "TcpHarpCubicV6", "TcpHarpCubicV7"]
+expected_types = ["TcpCubic", "TcpHarpCubicV6", "TcpHarpCubicV7", "TcpHarpCubicV7"]
 actual_types = [run["tcp_socket_type"] for run in runs]
 if actual_types != expected_types:
-    raise ValueError(f"Unexpected TCP variants: {actual_types}")
+    raise ValueError(f"Unexpected TCP types: {actual_types}")
+expected_variants = ["cubic", "v6", "v7", "v7_ab"]
+actual_variants = [run["variant"] for run in runs]
+if actual_variants != expected_variants:
+    raise ValueError(f"Unexpected TCP variants: {actual_variants}")
+if [run["v7_ml_hygiene"] for run in runs] != [False, False, False, True]:
+    raise ValueError("Only the v7_ab run may enable the A/B feature hygiene")
 
 if len({run["name"] for run in runs}) != len(runs):
     raise ValueError("Run names must be unique")
@@ -144,6 +150,8 @@ for setting in (
     "TcpHarpCubicV7::RandomBeta=0.95",
     "TcpHarpCubicV7::V2BandwidthWindow=5s",
     "TcpHarpCubicV7::V2BandwidthQuantile=0.90",
+    "TcpHarpCubicV7::ExcludeHarpRecoveriesFromLossHistory=",
+    "TcpHarpCubicV7::ResetEstimatorOnHarpSignal=",
 ):
     if setting not in runner:
         raise ValueError("Missing V7 runner setting: " + setting)
@@ -157,6 +165,6 @@ for inherited_name in ("EnableAdaptiveBeta", "NormalBeta", "HandoverBeta"):
         raise ValueError("Inherited CLI attribute must use its V6 TypeId: " + invalid)
 
 print(
-    "Validation passed: CUBIC/V6/V7 share alternating uplink/downlink loss "
+    "Validation passed: CUBIC/V6/V7/V7+A/B share alternating uplink/downlink loss "
     "windows that avoid handovers"
 )
