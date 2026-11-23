@@ -28,10 +28,13 @@ if [ "$1" == "--help" ]; then
 fi
 
 # Extract copy of ns-3
+# Existing files are never overwritten.  This keeps tracked files such as
+# simulator/contrib/.gitignore, and keeps ns-3 sources that were already
+# patched by an earlier run, so the patch checks below stay consistent when
+# this script is run more than once.  (Overwriting reverted the patched files
+# while files added by a patch survived, leaving a half-applied patch.)
 echo "Unzipping clean ns-3 (no overwrites)"
-tar jxvf ${NS3_VERSION}.tar.bz2 || exit 1
-cp -r ${NS3_VERSION}/* simulator/ || exit 1
-rm -r ${NS3_VERSION} || exit 1
+tar jxf ${NS3_VERSION}.tar.bz2 --strip-components=1 --skip-old-files -C simulator || exit 1
 
 # Reconstruct the ns-3 core extensions that are intentionally not tracked under
 # simulator/src/.  patch(1) is used because simulator/ is a subdirectory of the
@@ -80,4 +83,4 @@ else
 fi
 
 # Perform the build
-./ns3 -j4 || exit 1
+./ns3 build -j4 || exit 1
