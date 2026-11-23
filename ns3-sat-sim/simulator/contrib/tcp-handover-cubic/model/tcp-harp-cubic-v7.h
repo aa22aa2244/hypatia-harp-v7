@@ -50,8 +50,22 @@ class TcpHarpCubicV7 : public TcpHarpCubicV6
     uint32_t GetSsThresh(Ptr<const TcpSocketState> tcb, uint32_t bytesInFlight) override;
     Ptr<TcpCongestionOps> Fork() override;
 
+    void ObserveAck(const TcpHeader& tcpHeader,
+                    uint32_t segmentSize,
+                    uint32_t cwndSegments) override;
+    bool GetRecoveryTargetUpdate(Ptr<const TcpSocketState> tcb, uint32_t& target) override;
+
     uint64_t GetMlLossDecisions() const;
     uint64_t GetMlRandomAssists() const;
+
+    /** Diagnostics for the feature-hygiene options (A/B). */
+    uint64_t GetPathEstimatorResets() const;
+    uint64_t GetRetractedLossEvents() const;
+    uint32_t GetPendingSenderLossEvents() const;
+    double GetLossHistory() const;
+    std::size_t GetDeliveryRateHistorySize() const;
+    double GetMinRttSeconds() const;
+    bool IsV2FeatureValid() const;
 
   protected:
     double SelectNormalLossBeta(Ptr<const TcpSocketState> tcb,
@@ -65,6 +79,21 @@ class TcpHarpCubicV7 : public TcpHarpCubicV6
      */
     virtual bool GetCongestionPrediction(double& probability) const;
 
+    /**
+     * Add traffic observed inside the current monitor interval.
+     *
+     * The deployed path feeds this from the socket Tx trace and PktsAcked();
+     * unit tests call it directly because they do not create a socket.
+     */
+    void RecordIntervalTraffic(uint64_t sentBytes, uint64_t ackedBytes, double rttSeconds);
+
+    /**
+     * Close the current monitor interval at time `now`: update the v2-A
+     * estimator and features, fold the interval loss rate into loss_history
+     * and reset the interval accumulators.
+     */
+    void CloseInterval(Time now, uint32_t segmentSize, double cwndBytes, double inFlightBytes);
+
   private:
     static constexpr uint32_t FEATURE_COUNT = 7;
 
@@ -75,6 +104,7 @@ class TcpHarpCubicV7 : public TcpHarpCubicV6
                  Ptr<const TcpSocketBase> socket);
     void SampleInterval();
     double EstimateBandwidthPps() const;
+    void ResetPathEstimator(const char* direction, uint16_t epoch);
 
     Time m_monitorInterval{MilliSeconds(100)};
     uint32_t m_warmupIntervals{5};
@@ -83,6 +113,10 @@ class TcpHarpCubicV7 : public TcpHarpCubicV6
     double m_randomBeta{0.95};
     Time m_bandwidthWindow{Seconds(5)};
     double m_bandwidthQuantile{0.90};
+    // (A) Count only V6-normal Recoveries in loss_history.
+    bool m_excludeHarpRecoveriesFromLossHistory{false};
+    // (B) Restart path-dependent v2-A estimation on every new HARP signal epoch.
+    bool m_resetEstimatorOnHarpSignal{false};
 
     Ptr<TcpSocketState> m_tcb;
     Ptr<TcpSocketBase> m_socket;
@@ -103,6 +137,22 @@ class TcpHarpCubicV7 : public TcpHarpCubicV6
     double m_estimatedBdpPackets{0.0};
     double m_minRttSeconds{0.0};
     bool m_latestV2FeatureValid{false};
+
+    // (A) state.  A V6-normal Recovery that V6 later revises into a HARP
+    // Recovery (late signal) has its loss_history contribution retracted.
+    bool m_normalPathTaken{false};
+    bool m_retractableLossValid{false};
+    bool m_retractableLossFolded{false};
+    double m_retractableLossContribution{0.0};
+    uint64_t m_retractedLossEvents{0};
+
+    // (B) state.  Epochs are tracked independently of V6 so V6 stays unchanged.
+    bool m_seenDataEpochValid{false};
+    bool m_seenAckEpochValid{false};
+    uint16_t m_seenDataEpoch{0};
+    uint16_t m_seenAckEpoch{0};
+    bool m_intervalCrossesPathChange{false};
+    uint64_t m_pathEstimatorResets{0};
 
     uint64_t m_mlLossDecisions{0};
     uint64_t m_mlRandomAssists{0};

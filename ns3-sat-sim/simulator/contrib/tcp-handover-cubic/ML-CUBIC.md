@@ -123,6 +123,19 @@ V7-specific attributes and defaults:
 | `RandomBeta` | `0.95` | Beta used for a high-confidence random loss |
 | `V2BandwidthWindow` | `5s` | Delivery-rate history for the v2-A estimator |
 | `V2BandwidthQuantile` | `0.90` | Delivery-rate quantile used as bandwidth estimate |
+| `ExcludeHarpRecoveriesFromLossHistory` | `false` | (A) Count only V6-normal Recoveries in `loss_history`; a late-signal revision retracts its count |
+| `ResetEstimatorOnHarpSignal` | `false` | (B) On a new HARP DATA/ACK epoch, clear min-RTT and delivery-rate history, drop the spanning interval, and re-warm |
+
+Both feature-hygiene options default to `false`, so existing V7 results stay
+reproducible. Enable them together for the hygiene variant:
+
+```bash
+--ns3::TcpHarpCubicV7::ExcludeHarpRecoveriesFromLossHistory=true \
+--ns3::TcpHarpCubicV7::ResetEstimatorOnHarpSignal=true
+```
+
+The `HarpV7LossHistory` and `HarpV7Estimator` log lines record each counted or
+retracted Recovery and each path reset.
 
 When overriding inherited policy attributes on the ns-3 command line, use
 their defining V6 TypeId (for example,

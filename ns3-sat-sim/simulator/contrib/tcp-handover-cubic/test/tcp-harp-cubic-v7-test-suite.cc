@@ -92,6 +92,30 @@ class ForcedCongestedTcpHarpCubicV7 : public TcpHarpCubicV7
     }
 };
 
+/** Forced random prediction plus public access to the interval seams. */
+class HygieneTcpHarpCubicV7 : public ForcedRandomTcpHarpCubicV7
+{
+  public:
+    void Interval(Time end, uint64_t bytes, double rttSeconds)
+    {
+        RecordIntervalTraffic(bytes, bytes, rttSeconds);
+        CloseInterval(end, 1000, 100000, 90000);
+    }
+
+    void SendOnlyInterval(Time end, uint64_t sentBytes)
+    {
+        RecordIntervalTraffic(sentBytes, 0, 0.0);
+        CloseInterval(end, 1000, 100000, 90000);
+    }
+};
+
+void
+ReceiveSignal(Ptr<TcpHarpCubicV7> v7, TcpOptionHarp::Signal signal, uint16_t epoch)
+{
+    const TcpHeader ack = MakeV7Ack(0, false, true, signal, epoch);
+    v7->ObserveAck(ack, 1000, 100);
+}
+
 } // namespace
 
 class TcpHarpCubicV7PolicyTest : public TestCase
@@ -212,6 +236,185 @@ class TcpHarpCubicV7LateSignalTest : public TestCase
     Ptr<ForcedRandomTcpHarpCubicV7> m_v7;
 };
 
+class TcpHarpCubicV7LossHistoryTest : public TestCase
+{
+  public:
+    TcpHarpCubicV7LossHistoryTest()
+        : TestCase("HARP-Cubic V7 (A) counts only V6-normal Recoveries in loss_history")
+    {
+    }
+
+  private:
+    void DoRun() override
+    {
+        // Legacy V7: a qualified HARP Recovery is counted as a sender loss.
+        Ptr<ForcedRandomTcpHarpCubicV7> legacy = CreateObject<ForcedRandomTcpHarpCubicV7>();
+        NS_TEST_ASSERT_MSG_EQ(RunV7Recovery(legacy, MakeV7TestState(), 7, true),
+                              85000,
+                              "Legacy V7 HARP Recovery keeps the V6 target");
+        NS_TEST_ASSERT_MSG_EQ(legacy->GetPendingSenderLossEvents(),
+                              1,
+                              "Legacy V7 counts a HARP Recovery in loss_history");
+
+        Ptr<ForcedRandomTcpHarpCubicV7> excluded = CreateObject<ForcedRandomTcpHarpCubicV7>();
+        excluded->SetAttribute("ExcludeHarpRecoveriesFromLossHistory", BooleanValue(true));
+        NS_TEST_ASSERT_MSG_EQ(RunV7Recovery(excluded, MakeV7TestState(), 7, true),
+                              85000,
+                              "(A) must not change the V6 HARP target");
+        NS_TEST_ASSERT_MSG_EQ(excluded->GetPendingSenderLossEvents(),
+                              0,
+                              "(A) a qualified HARP Recovery must not be counted");
+        NS_TEST_ASSERT_MSG_EQ(RunV7Recovery(excluded, MakeV7TestState(), 7),
+                              85000,
+                              "(A) an active-episode followup keeps the saved target");
+        NS_TEST_ASSERT_MSG_EQ(excluded->GetPendingSenderLossEvents(),
+                              0,
+                              "(A) an active-episode followup must not be counted");
+
+        Ptr<ForcedRandomTcpHarpCubicV7> normal = CreateObject<ForcedRandomTcpHarpCubicV7>();
+        normal->SetAttribute("ExcludeHarpRecoveriesFromLossHistory", BooleanValue(true));
+        NS_TEST_ASSERT_MSG_EQ(RunV7Recovery(normal, MakeV7TestState(), 150),
+                              95000,
+                              "(A) must not change the ML normal-loss response");
+        NS_TEST_ASSERT_MSG_EQ(normal->GetPendingSenderLossEvents(),
+                              1,
+                              "(A) a V6-normal Recovery must still be counted");
+
+        Simulator::Destroy();
+    }
+};
+
+class TcpHarpCubicV7LateRetractTest : public TestCase
+{
+  public:
+    TcpHarpCubicV7LateRetractTest()
+        : TestCase("HARP-Cubic V7 (A) retracts a normal loss revised by a late HARP signal")
+    {
+    }
+
+  private:
+    void LateSignal()
+    {
+        ReceiveSignal(m_v7, TcpOptionHarp::Signal::DATA_ECHO, 7);
+        uint32_t target = 0;
+        NS_TEST_ASSERT_MSG_EQ(m_v7->GetRecoveryTargetUpdate(m_tcb, target),
+                              true,
+                              "The late signal must revise the Recovery");
+        NS_TEST_ASSERT_MSG_EQ(m_v7->GetRetractedLossEvents(), 1, "One loss must be retracted");
+    }
+
+    void DoRun() override
+    {
+        // Retract before the interval is folded.
+        m_tcb = MakeV7TestState();
+        m_tcb->m_congState = TcpSocketState::CA_RECOVERY;
+        m_v7 = CreateObject<HygieneTcpHarpCubicV7>();
+        m_v7->SetAttribute("ExcludeHarpRecoveriesFromLossHistory", BooleanValue(true));
+        RunV7Recovery(m_v7, m_tcb, 7);
+        NS_TEST_ASSERT_MSG_EQ(m_v7->GetPendingSenderLossEvents(), 1, "Counted as normal first");
+        Simulator::Schedule(MilliSeconds(100), &TcpHarpCubicV7LateRetractTest::LateSignal, this);
+        Simulator::Run();
+        NS_TEST_ASSERT_MSG_EQ(m_v7->GetPendingSenderLossEvents(),
+                              0,
+                              "An unfolded revised loss must be removed from the interval");
+        Simulator::Destroy();
+
+        // Retract after the interval holding the loss was folded.
+        m_tcb = MakeV7TestState();
+        m_tcb->m_congState = TcpSocketState::CA_RECOVERY;
+        m_v7 = CreateObject<HygieneTcpHarpCubicV7>();
+        m_v7->SetAttribute("ExcludeHarpRecoveriesFromLossHistory", BooleanValue(true));
+        RunV7Recovery(m_v7, m_tcb, 7);
+        m_v7->SendOnlyInterval(MilliSeconds(50), 10000);
+        NS_TEST_ASSERT_MSG_EQ_TOL(m_v7->GetLossHistory(),
+                                  0.02,
+                                  1e-12,
+                                  "One loss in ten sent packets folds to 0.2 * 0.1");
+        m_v7->SendOnlyInterval(MilliSeconds(80), 10000);
+        NS_TEST_ASSERT_MSG_EQ_TOL(m_v7->GetLossHistory(),
+                                  0.016,
+                                  1e-12,
+                                  "loss_history decays by 0.8 per interval");
+        Simulator::Schedule(MilliSeconds(100), &TcpHarpCubicV7LateRetractTest::LateSignal, this);
+        Simulator::Run();
+        NS_TEST_ASSERT_MSG_EQ_TOL(m_v7->GetLossHistory(),
+                                  0.0,
+                                  1e-12,
+                                  "A folded revised loss must be removed from loss_history");
+        Simulator::Destroy();
+    }
+
+    Ptr<TcpSocketState> m_tcb;
+    Ptr<HygieneTcpHarpCubicV7> m_v7;
+};
+
+class TcpHarpCubicV7EstimatorResetTest : public TestCase
+{
+  public:
+    TcpHarpCubicV7EstimatorResetTest()
+        : TestCase("HARP-Cubic V7 (B) restarts v2-A path estimation on a new HARP signal")
+    {
+    }
+
+  private:
+    void DoRun() override
+    {
+        Ptr<HygieneTcpHarpCubicV7> v7 = CreateObject<HygieneTcpHarpCubicV7>();
+        v7->SetAttribute("ResetEstimatorOnHarpSignal", BooleanValue(true));
+        int64_t ms = 0;
+        for (int i = 0; i < 6; ++i)
+        {
+            ms += 100;
+            v7->Interval(MilliSeconds(ms), 20000, 0.050);
+        }
+        NS_TEST_ASSERT_MSG_EQ(v7->IsV2FeatureValid(), true, "Warm estimator before handover");
+        NS_TEST_ASSERT_MSG_EQ_TOL(v7->GetMinRttSeconds(), 0.050, 1e-12, "Old-path min RTT");
+
+        ReceiveSignal(v7, TcpOptionHarp::Signal::DATA_ECHO, 7);
+        NS_TEST_ASSERT_MSG_EQ(v7->GetPathEstimatorResets(), 1, "A new DATA epoch resets");
+        NS_TEST_ASSERT_MSG_EQ(v7->IsV2FeatureValid(), false, "Reset invalidates features");
+        NS_TEST_ASSERT_MSG_EQ(v7->GetDeliveryRateHistorySize(), 0, "History is cleared");
+        NS_TEST_ASSERT_MSG_EQ_TOL(v7->GetMinRttSeconds(), 0.0, 1e-12, "Min RTT is cleared");
+
+        // The interval spanning the path change is discarded, even its RTTs.
+        ms += 100;
+        v7->Interval(MilliSeconds(ms), 20000, 0.030);
+        NS_TEST_ASSERT_MSG_EQ(v7->GetDeliveryRateHistorySize(), 0, "Spanning interval dropped");
+        NS_TEST_ASSERT_MSG_EQ_TOL(v7->GetMinRttSeconds(), 0.0, 1e-12, "Spanning RTT ignored");
+
+        // Invalid features make GetCongestionPrediction() not ready, so a
+        // normal loss during re-warmup takes the V6 beta (see PolicyTest's
+        // pre-warmup case).
+
+        for (int i = 0; i < 4; ++i)
+        {
+            ms += 100;
+            v7->Interval(MilliSeconds(ms), 20000, 0.080);
+        }
+        NS_TEST_ASSERT_MSG_EQ(v7->IsV2FeatureValid(), false, "Four new-path intervals not enough");
+        ms += 100;
+        v7->Interval(MilliSeconds(ms), 20000, 0.080);
+        NS_TEST_ASSERT_MSG_EQ(v7->IsV2FeatureValid(), true, "Five new-path intervals re-warm");
+        NS_TEST_ASSERT_MSG_EQ_TOL(v7->GetMinRttSeconds(), 0.080, 1e-12, "New-path min RTT");
+
+        ReceiveSignal(v7, TcpOptionHarp::Signal::DATA_ECHO, 7);
+        NS_TEST_ASSERT_MSG_EQ(v7->GetPathEstimatorResets(), 1, "A repeated epoch must not reset");
+        ReceiveSignal(v7, TcpOptionHarp::Signal::ACK_MARK, 3);
+        NS_TEST_ASSERT_MSG_EQ(v7->GetPathEstimatorResets(), 2, "A new ACK epoch resets");
+
+        Ptr<HygieneTcpHarpCubicV7> legacy = CreateObject<HygieneTcpHarpCubicV7>();
+        for (int i = 1; i <= 6; ++i)
+        {
+            legacy->Interval(MilliSeconds(100 * i), 20000, 0.050);
+        }
+        ReceiveSignal(legacy, TcpOptionHarp::Signal::DATA_ECHO, 7);
+        NS_TEST_ASSERT_MSG_EQ(legacy->GetPathEstimatorResets(), 0, "Legacy V7 never resets");
+        NS_TEST_ASSERT_MSG_EQ(legacy->IsV2FeatureValid(), true, "Legacy features stay valid");
+
+        Simulator::Destroy();
+    }
+};
+
 class TcpHarpCubicV7ForkTest : public TestCase
 {
   public:
@@ -233,6 +436,8 @@ class TcpHarpCubicV7ForkTest : public TestCase
         prototype->SetAttribute("V2BandwidthQuantile", DoubleValue(0.80));
         prototype->SetAttribute("HandoverWindow", TimeValue(MilliSeconds(175)));
         prototype->SetAttribute("HandoverBeta", DoubleValue(0.82));
+        prototype->SetAttribute("ExcludeHarpRecoveriesFromLossHistory", BooleanValue(true));
+        prototype->SetAttribute("ResetEstimatorOnHarpSignal", BooleanValue(true));
 
         Ptr<TcpHarpCubicV7> forked = DynamicCast<TcpHarpCubicV7>(prototype->Fork());
         NS_TEST_ASSERT_MSG_NE(forked, nullptr, "Fork must preserve the V7 concrete type");
@@ -274,6 +479,12 @@ class TcpHarpCubicV7ForkTest : public TestCase
                                   0.82,
                                   1e-12,
                                   "Inherited HandoverBeta must copy");
+        BooleanValue excludeHarp;
+        BooleanValue resetOnSignal;
+        forked->GetAttribute("ExcludeHarpRecoveriesFromLossHistory", excludeHarp);
+        forked->GetAttribute("ResetEstimatorOnHarpSignal", resetOnSignal);
+        NS_TEST_ASSERT_MSG_EQ(excludeHarp.Get(), true, "(A) attribute must copy");
+        NS_TEST_ASSERT_MSG_EQ(resetOnSignal.Get(), true, "(B) attribute must copy");
         NS_TEST_ASSERT_MSG_EQ(forked->GetMlLossDecisions(),
                               0,
                               "A fork must start with fresh runtime ML state");
@@ -290,6 +501,9 @@ class TcpHarpCubicV7TestSuite : public TestSuite
     {
         AddTestCase(new TcpHarpCubicV7PolicyTest(), TestCase::Duration::QUICK);
         AddTestCase(new TcpHarpCubicV7LateSignalTest(), TestCase::Duration::QUICK);
+        AddTestCase(new TcpHarpCubicV7LossHistoryTest(), TestCase::Duration::QUICK);
+        AddTestCase(new TcpHarpCubicV7LateRetractTest(), TestCase::Duration::QUICK);
+        AddTestCase(new TcpHarpCubicV7EstimatorResetTest(), TestCase::Duration::QUICK);
         AddTestCase(new TcpHarpCubicV7ForkTest(), TestCase::Duration::QUICK);
     }
 };

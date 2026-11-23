@@ -17,6 +17,7 @@
 #include "ns3/simulator.h"
 #include "ns3/tcp-header.h"
 #include "ns3/tcp-l4-protocol.h"
+#include "ns3/tcp-option-harp.h"
 #include "ns3/tcp-socket-base.h"
 #include "ns3/uinteger.h"
 
@@ -73,6 +74,21 @@ TcpHarpCubicV7::GetTypeId()
                           DoubleValue(0.90),
                           MakeDoubleAccessor(&TcpHarpCubicV7::m_bandwidthQuantile),
                           MakeDoubleChecker<double>(0.5, 1.0))
+            .AddAttribute("ExcludeHarpRecoveriesFromLossHistory",
+                          "(A) Count only V6-normal Recoveries in the v2-A loss_history "
+                          "feature; HARP-owned Recoveries, including late-signal "
+                          "revisions, are excluded",
+                          BooleanValue(false),
+                          MakeBooleanAccessor(
+                              &TcpHarpCubicV7::m_excludeHarpRecoveriesFromLossHistory),
+                          MakeBooleanChecker())
+            .AddAttribute("ResetEstimatorOnHarpSignal",
+                          "(B) On each new HARP DATA/ACK signal epoch, clear the min-RTT "
+                          "and delivery-rate history, discard the interval that spans the "
+                          "path change, and require a fresh v2-A warmup",
+                          BooleanValue(false),
+                          MakeBooleanAccessor(&TcpHarpCubicV7::m_resetEstimatorOnHarpSignal),
+                          MakeBooleanChecker())
             .AddTraceSource("CongestionProbability",
                             "v2-A probability that a V6-normal loss is congestion-driven",
                             MakeTraceSourceAccessor(&TcpHarpCubicV7::m_congestionProbability),
@@ -101,7 +117,9 @@ TcpHarpCubicV7::TcpHarpCubicV7(const TcpHarpCubicV7& other)
       m_randomThreshold(other.m_randomThreshold),
       m_randomBeta(other.m_randomBeta),
       m_bandwidthWindow(other.m_bandwidthWindow),
-      m_bandwidthQuantile(other.m_bandwidthQuantile)
+      m_bandwidthQuantile(other.m_bandwidthQuantile),
+      m_excludeHarpRecoveriesFromLossHistory(other.m_excludeHarpRecoveriesFromLossHistory),
+      m_resetEstimatorOnHarpSignal(other.m_resetEstimatorOnHarpSignal)
 {
 }
 
@@ -133,10 +151,21 @@ TcpHarpCubicV7::PktsAcked(Ptr<TcpSocketState> tcb,
 {
     TcpHarpCubicV6::PktsAcked(tcb, segmentsAcked, rtt);
     EnsureStarted(tcb);
-    m_bytesAcked += static_cast<uint64_t>(segmentsAcked) * tcb->m_segmentSize;
-    if (rtt.IsStrictlyPositive())
+    RecordIntervalTraffic(0,
+                          static_cast<uint64_t>(segmentsAcked) * tcb->m_segmentSize,
+                          rtt.IsStrictlyPositive() ? rtt.GetSeconds() : 0.0);
+}
+
+void
+TcpHarpCubicV7::RecordIntervalTraffic(uint64_t sentBytes,
+                                      uint64_t ackedBytes,
+                                      double rttSeconds)
+{
+    m_bytesSent += sentBytes;
+    m_bytesAcked += ackedBytes;
+    if (rttSeconds > 0.0)
     {
-        m_rttSamples.push_back(rtt.GetSeconds());
+        m_rttSamples.push_back(rttSeconds);
     }
 }
 
@@ -148,10 +177,125 @@ TcpHarpCubicV7::GetSsThresh(Ptr<const TcpSocketState> tcb, uint32_t bytesInFligh
     m_congestionProbability = 1.0;
     m_selectedNormalBeta = 0.0;
     m_randomAssist = 0;
+    m_normalPathTaken = false;
 
     const uint32_t target = TcpHarpCubicV6::GetSsThresh(tcb, bytesInFlight);
-    ++m_senderLossEvents;
+
+    // (A) A HARP-owned Recovery (qualified signal or active episode) bypasses
+    // SelectNormalLossBeta().  Counting it would raise loss_history after every
+    // handover, which pushes v2-A towards "random" for the next real loss.
+    const bool countLoss = !m_excludeHarpRecoveriesFromLossHistory || m_normalPathTaken;
+    if (countLoss)
+    {
+        ++m_senderLossEvents;
+    }
+    // Only a counted normal Recovery can later be revised by a late HARP signal.
+    m_retractableLossValid = m_excludeHarpRecoveriesFromLossHistory && m_normalPathTaken;
+    m_retractableLossFolded = false;
+    m_retractableLossContribution = 0.0;
+    NS_LOG_INFO("HarpV7LossHistory"
+                << " event=RECOVERY"
+                << " normal_path=" << (m_normalPathTaken ? 1 : 0)
+                << " counted=" << (countLoss ? 1 : 0));
     return target;
+}
+
+bool
+TcpHarpCubicV7::GetRecoveryTargetUpdate(Ptr<const TcpSocketState> tcb, uint32_t& target)
+{
+    const bool updated = TcpHarpCubicV6::GetRecoveryTargetUpdate(tcb, target);
+    if (updated && m_retractableLossValid)
+    {
+        // V6 re-owned a Recovery that was first counted as normal loss.
+        if (!m_retractableLossFolded)
+        {
+            if (m_senderLossEvents > 0)
+            {
+                --m_senderLossEvents;
+            }
+        }
+        else
+        {
+            m_lossHistory = std::max(0.0, m_lossHistory - m_retractableLossContribution);
+        }
+        ++m_retractedLossEvents;
+        NS_LOG_INFO("HarpV7LossHistory"
+                    << " event=LATE_SIGNAL_RETRACT"
+                    << " already_folded=" << (m_retractableLossFolded ? 1 : 0)
+                    << " retracted_contribution=" << m_retractableLossContribution
+                    << " loss_history=" << m_lossHistory);
+    }
+    if (updated)
+    {
+        m_retractableLossValid = false;
+    }
+    return updated;
+}
+
+void
+TcpHarpCubicV7::ObserveAck(const TcpHeader& tcpHeader,
+                           uint32_t segmentSize,
+                           uint32_t cwndSegments)
+{
+    TcpHarpCubicV6::ObserveAck(tcpHeader, segmentSize, cwndSegments);
+
+    for (const auto& option : tcpHeader.GetOptionList())
+    {
+        if (option->GetKind() != TcpOption::HARP)
+        {
+            continue;
+        }
+        const auto harp = DynamicCast<const TcpOptionHarp>(option);
+        if (!harp)
+        {
+            continue;
+        }
+
+        if (harp->GetSignal() == TcpOptionHarp::Signal::DATA_ECHO)
+        {
+            const bool newEpoch = !m_seenDataEpochValid || harp->GetEpoch() != m_seenDataEpoch;
+            m_seenDataEpochValid = true;
+            m_seenDataEpoch = harp->GetEpoch();
+            if (newEpoch && m_resetEstimatorOnHarpSignal)
+            {
+                ResetPathEstimator("DATA", harp->GetEpoch());
+            }
+        }
+        else if (harp->GetSignal() == TcpOptionHarp::Signal::ACK_MARK)
+        {
+            const bool newEpoch = !m_seenAckEpochValid || harp->GetEpoch() != m_seenAckEpoch;
+            m_seenAckEpochValid = true;
+            m_seenAckEpoch = harp->GetEpoch();
+            if (newEpoch && m_resetEstimatorOnHarpSignal)
+            {
+                ResetPathEstimator("ACK", harp->GetEpoch());
+            }
+        }
+    }
+}
+
+void
+TcpHarpCubicV7::ResetPathEstimator(const char* direction, uint16_t epoch)
+{
+    // (B) A handover changes the propagation RTT and possibly the bottleneck.
+    // Lifetime min-RTT and the 5 s delivery-rate quantile then describe the old
+    // path; keeping them biases latency_ratio, cwnd_bdp_ratio and
+    // normalized_throughput.  Until a fresh warmup completes, the prediction is
+    // not ready and V7 falls back to the V6 normal beta.
+    // loss_history is not path-specific and is retained.
+    m_deliveryRateHistory.clear();
+    m_estimatedBandwidthPps = 0.0;
+    m_estimatedBdpPackets = 0.0;
+    m_minRttSeconds = 0.0;
+    m_minAverageRtt = 0.0;
+    m_latestV2FeatureValid = false;
+    m_intervalCrossesPathChange = true;
+    ++m_pathEstimatorResets;
+    NS_LOG_INFO("HarpV7Estimator"
+                << " event=PATH_RESET"
+                << " direction=" << direction
+                << " epoch=" << epoch
+                << " resets=" << m_pathEstimatorResets);
 }
 
 Ptr<TcpCongestionOps>
@@ -172,10 +316,53 @@ TcpHarpCubicV7::GetMlRandomAssists() const
     return m_mlRandomAssists;
 }
 
+uint64_t
+TcpHarpCubicV7::GetPathEstimatorResets() const
+{
+    return m_pathEstimatorResets;
+}
+
+uint64_t
+TcpHarpCubicV7::GetRetractedLossEvents() const
+{
+    return m_retractedLossEvents;
+}
+
+uint32_t
+TcpHarpCubicV7::GetPendingSenderLossEvents() const
+{
+    return m_senderLossEvents;
+}
+
+double
+TcpHarpCubicV7::GetLossHistory() const
+{
+    return m_lossHistory;
+}
+
+std::size_t
+TcpHarpCubicV7::GetDeliveryRateHistorySize() const
+{
+    return m_deliveryRateHistory.size();
+}
+
+double
+TcpHarpCubicV7::GetMinRttSeconds() const
+{
+    return m_minRttSeconds;
+}
+
+bool
+TcpHarpCubicV7::IsV2FeatureValid() const
+{
+    return m_latestV2FeatureValid;
+}
+
 double
 TcpHarpCubicV7::SelectNormalLossBeta(Ptr<const TcpSocketState> tcb,
                                      uint32_t bytesInFlight)
 {
+    m_normalPathTaken = true;
     const double fallback =
         TcpHarpCubicV6::SelectNormalLossBeta(tcb, bytesInFlight);
     double probability = 1.0;
@@ -292,7 +479,7 @@ TcpHarpCubicV7::TxTrace(Ptr<const Packet> packet,
 {
     (void)header;
     (void)socket;
-    m_bytesSent += packet->GetSize();
+    RecordIntervalTraffic(packet->GetSize(), 0, 0.0);
 }
 
 void
@@ -303,9 +490,23 @@ TcpHarpCubicV7::SampleInterval()
         return;
     }
 
-    const Time now = Simulator::Now();
+    CloseInterval(Simulator::Now(), m_tcb->m_segmentSize, m_tcb->m_cWnd, m_tcb->m_bytesInFlight);
+    m_sampleEvent =
+        Simulator::Schedule(m_monitorInterval, &TcpHarpCubicV7::SampleInterval, this);
+}
+
+void
+TcpHarpCubicV7::CloseInterval(Time now,
+                              uint32_t segmentSizeBytes,
+                              double cwndBytes,
+                              double inFlightBytes)
+{
     const double duration = (now - m_intervalStart).GetSeconds();
-    const double segmentSize = static_cast<double>(m_tcb->m_segmentSize);
+    const double segmentSize = static_cast<double>(segmentSizeBytes);
+    // (B) RTT and delivery samples of an interval that spans a HARP path
+    // change mix the old and new paths; use none of them for estimation.
+    const bool crossesPathChange = m_intervalCrossesPathChange;
+    m_intervalCrossesPathChange = false;
     const double sentPackets = segmentSize > 0.0 ? m_bytesSent / segmentSize : 0.0;
     const double ackedPackets = segmentSize > 0.0 ? m_bytesAcked / segmentSize : 0.0;
     const double sendRatePps = duration > 0.0 ? sentPackets / duration : 0.0;
@@ -335,7 +536,7 @@ TcpHarpCubicV7::SampleInterval()
             latencyGradient =
                 duration > 0.0 ? (secondMean - firstMean) / duration : 0.0;
         }
-        if (m_minAverageRtt == 0.0 || averageRtt < m_minAverageRtt)
+        if (!crossesPathChange && (m_minAverageRtt == 0.0 || averageRtt < m_minAverageRtt))
         {
             m_minAverageRtt = averageRtt;
         }
@@ -346,10 +547,10 @@ TcpHarpCubicV7::SampleInterval()
                                     : 1.0;
     const double currentLossRate =
         sentPackets > 0.0 ? static_cast<double>(m_senderLossEvents) / sentPackets : 0.0;
-    const bool validInterval =
-        sentPackets > 0.0 && throughputPps > 0.0 && !m_rttSamples.empty();
+    const bool validInterval = !crossesPathChange && sentPackets > 0.0 &&
+                               throughputPps > 0.0 && !m_rttSamples.empty();
 
-    if (!m_rttSamples.empty())
+    if (!crossesPathChange && !m_rttSamples.empty())
     {
         const double intervalMinRtt =
             *std::min_element(m_rttSamples.begin(), m_rttSamples.end());
@@ -374,8 +575,6 @@ TcpHarpCubicV7::SampleInterval()
                                 m_estimatedBandwidthPps > 0.0 && m_minRttSeconds > 0.0;
     m_latestV2FeatureValid = validInterval && estimatorReady;
 
-    const double cwndBytes = m_tcb->m_cWnd;
-    const double inFlightBytes = m_tcb->m_bytesInFlight;
     const double cwndPackets = segmentSize > 0.0 ? cwndBytes / segmentSize : 0.0;
     const double inFlightPackets =
         segmentSize > 0.0 ? inFlightBytes / segmentSize : 0.0;
@@ -395,13 +594,21 @@ TcpHarpCubicV7::SampleInterval()
                            static_cast<float>(inFlightCwndRatio)}};
 
     m_lossHistory = 0.8 * m_lossHistory + 0.2 * currentLossRate;
+    if (m_retractableLossValid)
+    {
+        // Track the exact share of loss_history owed to the last counted normal
+        // Recovery, so a late HARP revision can remove it after folding.
+        m_retractableLossContribution =
+            m_retractableLossFolded
+                ? 0.8 * m_retractableLossContribution
+                : (sentPackets > 0.0 ? 0.2 / sentPackets : 0.0);
+        m_retractableLossFolded = true;
+    }
     m_intervalStart = now;
     m_bytesSent = 0;
     m_bytesAcked = 0;
     m_senderLossEvents = 0;
     m_rttSamples.clear();
-    m_sampleEvent =
-        Simulator::Schedule(m_monitorInterval, &TcpHarpCubicV7::SampleInterval, this);
 }
 
 double
