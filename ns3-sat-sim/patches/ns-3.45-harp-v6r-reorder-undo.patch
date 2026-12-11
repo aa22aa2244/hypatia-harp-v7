@@ -1,0 +1,312 @@
+diff --git a/src/internet/model/tcp-congestion-ops.h b/src/internet/model/tcp-congestion-ops.h
+index 351a4c9..df45cbf 100644
+--- a/src/internet/model/tcp-congestion-ops.h
++++ b/src/internet/model/tcp-congestion-ops.h
+@@ -154,6 +154,40 @@ class TcpCongestionOps : public Object
+         return false;
+     }
+ 
++    /**
++     * Optional reordering tolerance for SACK/dupack loss detection.
++     *
++     * Called once per hole, at the moment the socket would enter fast
++     * recovery from CA_DISORDER.  A strictly positive return value asks the
++     * socket to wait that long; if the hole is still there when the wait
++     * ends, the socket enters recovery as usual.  The default (zero) keeps
++     * the standard RFC 6675 behaviour unchanged.
++     *
++     * @param tcb internal congestion state
++     * @return how long to defer entering recovery for the current hole
++     */
++    virtual Time GetLossDetectionDelay(Ptr<const TcpSocketState> tcb [[maybe_unused]])
++    {
++        return Time(0);
++    }
++
++    /**
++     * Optional notification that a data segment is being retransmitted.
++     *
++     * Called by the socket for every retransmitted data segment (fast
++     * retransmit, PRR/recovery retransmissions, RTO) just before it is sent.
++     * Sender-side information only.  The default implementation does nothing.
++     *
++     * @param tcb internal congestion state
++     * @param seq first sequence number of the retransmitted segment
++     * @param size payload bytes of the retransmitted segment
++     */
++    virtual void NotifyRetransmit(Ptr<const TcpSocketState> tcb [[maybe_unused]],
++                                  SequenceNumber32 seq [[maybe_unused]],
++                                  uint32_t size [[maybe_unused]])
++    {
++    }
++
+     /**
+      * @brief Trigger events/calculations specific to a congestion state
+      *
+diff --git a/src/internet/model/tcp-cubic.cc b/src/internet/model/tcp-cubic.cc
+index d056cfe..3e4240d 100644
+--- a/src/internet/model/tcp-cubic.cc
++++ b/src/internet/model/tcp-cubic.cc
+@@ -498,6 +498,32 @@ TcpCubic::CongestionStateSet(Ptr<TcpSocketState> tcb, const TcpSocketState::TcpC
+     }
+ }
+ 
++TcpCubic::CubicGrowthState
++TcpCubic::SaveGrowthState() const
++{
++    CubicGrowthState s;
++    s.cWndCnt = m_cWndCnt;
++    s.lastMaxCwnd = m_lastMaxCwnd;
++    s.bicOriginPoint = m_bicOriginPoint;
++    s.bicK = m_bicK;
++    s.epochStart = m_epochStart;
++    s.ackCnt = m_ackCnt;
++    s.tcpCwnd = m_tcpCwnd;
++    return s;
++}
++
++void
++TcpCubic::RestoreGrowthState(const CubicGrowthState& s)
++{
++    m_cWndCnt = s.cWndCnt;
++    m_lastMaxCwnd = s.lastMaxCwnd;
++    m_bicOriginPoint = s.bicOriginPoint;
++    m_bicK = s.bicK;
++    m_epochStart = s.epochStart;
++    m_ackCnt = s.ackCnt;
++    m_tcpCwnd = s.tcpCwnd;
++}
++
+ void
+ TcpCubic::CubicReset(Ptr<const TcpSocketState> tcb)
+ {
+diff --git a/src/internet/model/tcp-cubic.h b/src/internet/model/tcp-cubic.h
+index d3c1ffc..bd64a1b 100644
+--- a/src/internet/model/tcp-cubic.h
++++ b/src/internet/model/tcp-cubic.h
+@@ -100,6 +100,30 @@ class TcpCubic : public TcpCongestionOps
+     virtual double GetLossReductionFactor(Ptr<const TcpSocketState> tcb,
+                                           uint32_t bytesInFlight);
+ 
++    /**
++     * Window-growth state written by GetSsThresh() (Wmax / fast convergence,
++     * end of epoch) and by the epoch that follows it.  A subclass that may
++     * undo a spurious reduction saves it before GetSsThresh() and restores it
++     * when the undo becomes final.  Measurements (min delay, HyStart) are not
++     * part of it.  Not used by TcpCubic itself.
++     */
++    struct CubicGrowthState
++    {
++        uint32_t cWndCnt{0};          //!< m_cWndCnt
++        uint32_t lastMaxCwnd{0};      //!< m_lastMaxCwnd
++        uint32_t bicOriginPoint{0};   //!< m_bicOriginPoint
++        double bicK{0.0};             //!< m_bicK
++        Time epochStart{Time::Min()}; //!< m_epochStart
++        uint32_t ackCnt{0};           //!< m_ackCnt
++        uint32_t tcpCwnd{0};          //!< m_tcpCwnd
++    };
++
++    /** @return a copy of the current window-growth state */
++    CubicGrowthState SaveGrowthState() const;
++
++    /** @param state window-growth state to restore */
++    void RestoreGrowthState(const CubicGrowthState& state);
++
+   private:
+     bool m_fastConvergence; //!< Enable or disable fast convergence algorithm
+     bool m_tcpFriendliness; //!< Enable or disable TCP-friendliness heuristic
+diff --git a/src/internet/model/tcp-socket-base.cc b/src/internet/model/tcp-socket-base.cc
+index 604a5f1..7f40577 100644
+--- a/src/internet/model/tcp-socket-base.cc
++++ b/src/internet/model/tcp-socket-base.cc
+@@ -1739,6 +1739,60 @@ TcpSocketBase::EnterRecovery(uint32_t currentDelivered)
+     // these steps are done after the ProcessAck function (SendPendingData)
+ }
+ 
++bool
++TcpSocketBase::DeferLossDetection()
++{
++    // A deferral is pending for this hole: keep waiting (limited transmit
++    // continues under the unchanged cwnd).
++    if (m_lossDeferEvent.IsPending())
++    {
++        if (m_lossDeferHole == m_highRxAckMark)
++        {
++            return true;
++        }
++        // The cumulative ACK moved on to a new hole: the old deferral is void.
++        m_lossDeferEvent.Cancel();
++    }
++    // Each hole gets at most one deferral.
++    if (m_lossDeferUsed && m_lossDeferHole == m_highRxAckMark)
++    {
++        return false;
++    }
++    const Time delay = m_congestionControl->GetLossDetectionDelay(m_tcb);
++    if (!delay.IsStrictlyPositive())
++    {
++        return false;
++    }
++    m_lossDeferUsed = true;
++    m_lossDeferHole = m_highRxAckMark;
++    m_lossDeferEvent = Simulator::Schedule(delay, &TcpSocketBase::LossDeferTimeout, this);
++    NS_LOG_DEBUG("Loss detection deferred by " << delay.As(Time::MS) << " for hole "
++                                               << m_lossDeferHole);
++    return true;
++}
++
++void
++TcpSocketBase::LossDeferTimeout()
++{
++    NS_LOG_FUNCTION(this);
++    // The hole was filled (state went back to OPEN) or the connection moved
++    // on (recovery/RTO/new hole): nothing to do.
++    if (m_tcb->m_congState != TcpSocketState::CA_DISORDER || m_highRxAckMark != m_lossDeferHole)
++    {
++        return;
++    }
++    const bool lost = ((m_dupAckCount >= m_retxThresh) &&
++                       ((m_highRxAckMark >= m_recover) || (!m_recoverActive))) ||
++                      m_txBuffer->IsLost(m_highRxAckMark);
++    if (!lost)
++    {
++        return;
++    }
++    EnterRecovery(0);
++    NS_ASSERT(m_tcb->m_congState == TcpSocketState::CA_RECOVERY);
++    SendPendingData(m_connected);
++}
++
+ void
+ TcpSocketBase::DupAck(uint32_t currentDelivered)
+ {
+@@ -1799,7 +1853,8 @@ TcpSocketBase::DupAck(uint32_t currentDelivered)
+         // after receiving new ACK smaller than m_recover. After that, m_dupackCount
+         // can be equal and larger than m_retxThresh and we should avoid entering
+         // CA_RECOVERY and reducing sending rate again.
+-        NS_ASSERT((m_dupAckCount <= m_retxThresh) || m_recoverActive);
++        // (A granted loss-detection deferral also lets DupAcks exceed DupThresh.)
++        NS_ASSERT((m_dupAckCount <= m_retxThresh) || m_recoverActive || m_lossDeferUsed);
+ 
+         // RFC 6675, Section 5, continuing:
+         // ... and take the following steps:
+@@ -1815,8 +1870,11 @@ TcpSocketBase::DupAck(uint32_t currentDelivered)
+         if ((m_dupAckCount == m_retxThresh) &&
+             ((m_highRxAckMark >= m_recover) || (!m_recoverActive)))
+         {
+-            EnterRecovery(currentDelivered);
+-            NS_ASSERT(m_tcb->m_congState == TcpSocketState::CA_RECOVERY);
++            if (!DeferLossDetection())
++            {
++                EnterRecovery(currentDelivered);
++                NS_ASSERT(m_tcb->m_congState == TcpSocketState::CA_RECOVERY);
++            }
+         }
+         // (2) If DupAcks < DupThresh but IsLost (HighACK + 1) returns true
+         // (indicating at least three segments have arrived above the current
+@@ -1824,8 +1882,11 @@ TcpSocketBase::DupAck(uint32_t currentDelivered)
+         // go to step (4).  Note that m_highRxAckMark is (HighACK + 1)
+         else if (m_txBuffer->IsLost(m_highRxAckMark))
+         {
+-            EnterRecovery(currentDelivered);
+-            NS_ASSERT(m_tcb->m_congState == TcpSocketState::CA_RECOVERY);
++            if (!DeferLossDetection())
++            {
++                EnterRecovery(currentDelivered);
++                NS_ASSERT(m_tcb->m_congState == TcpSocketState::CA_RECOVERY);
++            }
+         }
+         else
+         {
+@@ -3221,6 +3282,11 @@ TcpSocketBase::SendDataPacket(SequenceNumber32 seq, uint32_t maxSize, bool withA
+     uint8_t flags = withAck ? TcpHeader::ACK : 0;
+     uint32_t remainingData = m_txBuffer->SizeFromSequence(seq + SequenceNumber32(sz));
+ 
++    if (isRetransmission && sz > 0)
++    {
++        m_congestionControl->NotifyRetransmit(m_tcb, seq, sz);
++    }
++
+     // TCP sender should not send data out of the window advertised by the
+     // peer when it is not retransmission.
+     NS_ASSERT(isRetransmission ||
+@@ -3459,6 +3525,20 @@ TcpSocketBase::SendPendingData(bool withAck)
+         }
+         else
+         {
++            // Loss-detection deferral (reordering tolerance) in progress: the
++            // scoreboard may already call segments "lost", but they must not be
++            // retransmitted before the deferral ends.  Only previously unsent
++            // data may go out (limited transmit under the unchanged cwnd).
++            if (m_lossDeferEvent.IsPending() && next < m_tcb->m_highTxMark)
++            {
++                next = m_tcb->m_highTxMark;
++                if (m_txBuffer->SizeFromSequence(next) == 0)
++                {
++                    break;
++                }
++                nextHigh = next + m_tcb->m_segmentSize;
++            }
++
+             // It's time to transmit, but before do silly window and Nagle's check
+             uint32_t availableData = m_txBuffer->SizeFromSequence(next);
+ 
+@@ -3593,6 +3673,13 @@ TcpSocketBase::AvailableWindow() const
+ {
+     uint32_t win = Window();             // Number of bytes allowed to be outstanding
+     uint32_t inflight = BytesInFlight(); // Number of outstanding bytes
++    if (m_lossDeferEvent.IsPending())
++    {
++        // During a loss-detection deferral, segments the scoreboard calls
++        // "lost" are still treated as in flight: they may only be reordered,
++        // so they must not free window for extra new data.
++        inflight += m_txBuffer->GetLost();
++    }
+     return (inflight > win) ? 0 : win - inflight;
+ }
+ 
+@@ -4154,6 +4241,7 @@ TcpSocketBase::CancelAllTimers()
+     m_timewaitEvent.Cancel();
+     m_sendPendingDataEvent.Cancel();
+     m_pacingTimer.Cancel();
++    m_lossDeferEvent.Cancel();
+ }
+ 
+ /* Move TCP to Time_Wait state and schedule a transition to Closed state */
+diff --git a/src/internet/model/tcp-socket-base.h b/src/internet/model/tcp-socket-base.h
+index 8aff8ea..f7d42c7 100644
+--- a/src/internet/model/tcp-socket-base.h
++++ b/src/internet/model/tcp-socket-base.h
+@@ -1152,6 +1152,20 @@ class TcpSocketBase : public TcpSocket
+      */
+     void EnterRecovery(uint32_t currentDelivered);
+ 
++    /**
++     * @brief Ask the congestion control whether entering recovery for the
++     * current hole must be deferred (GetLossDetectionDelay).  Returns true
++     * while a deferral for this hole is pending.  With the default
++     * congestion-control hook (zero delay) it always returns false.
++     */
++    bool DeferLossDetection();
++
++    /**
++     * @brief End of a loss-detection deferral: enter recovery if the hole
++     * is still there.
++     */
++    void LossDeferTimeout();
++
+     /**
+      * @brief An RTO event happened
+      */
+@@ -1439,6 +1453,11 @@ class TcpSocketBase : public TcpSocket
+     uint32_t m_retxThresh{3};    //!< Fast Retransmit threshold
+     bool m_limitedTx{true};      //!< perform limited transmit
+ 
++    // Optional reordering tolerance requested by the congestion control
++    EventId m_lossDeferEvent{};            //!< pending end of a loss-detection deferral
++    bool m_lossDeferUsed{false};           //!< a deferral was granted for m_lossDeferHole
++    SequenceNumber32 m_lossDeferHole{0};   //!< HighACK of the deferred hole
++
+     // Transmission Control Block
+     Ptr<TcpSocketState> m_tcb;                 //!< Congestion control information
+     Ptr<TcpCongestionOps> m_congestionControl; //!< Congestion control

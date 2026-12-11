@@ -42,6 +42,9 @@ apply_patch_once simulator \
 apply_patch_once simulator \
   patches/ns-3.45-harp-core.patch \
   "HARP TCP core support"
+apply_patch_once simulator \
+  patches/ns-3.45-harp-v6r-reorder-undo.patch \
+  "HARP V6R ReorderWaitUndo core hooks"
 
 cd simulator || exit 1
 

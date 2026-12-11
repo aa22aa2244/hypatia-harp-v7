@@ -12,6 +12,7 @@
 #include "ns3/tcp-header.h"
 #include "ns3/tcp-option-harp.h"
 #include "ns3/tcp-option-sack.h"
+#include "ns3/tcp-option-ts.h"
 #include "ns3/uinteger.h"
 
 #include <algorithm>
@@ -82,7 +83,54 @@ TcpHarpCubicV6::GetTypeId()
                           "Confirmed normal samples required before adapting the threshold",
                           UintegerValue(3),
                           MakeUintegerAccessor(&TcpHarpCubicV6::m_gapBaselineMinSamples),
-                          MakeUintegerChecker<uint32_t>(1));
+                          MakeUintegerChecker<uint32_t>(1))
+            .AddAttribute("ReorderWaitUndo",
+                          "Variant (default off): during a HARP signal defer loss detection by "
+                          "a reorder window instead of the gap gate; a hole still open at the "
+                          "end is a real loss (normal CUBIC cut); a fast recovery whose holes "
+                          "were all filled by original segments (TCP timestamp echo older than "
+                          "the first retransmission) is undone to the pre-recovery cwnd",
+                          BooleanValue(false),
+                          MakeBooleanAccessor(&TcpHarpCubicV6::m_reorderWaitUndo),
+                          MakeBooleanChecker())
+            .AddAttribute("ReorderWindowQueueMultiple",
+                          "Reorder window as a multiple of the queueing-delay estimate "
+                          "SRTT - windowed min RTT (old-queue drain time)",
+                          DoubleValue(1.5),
+                          MakeDoubleAccessor(&TcpHarpCubicV6::m_reorderQueueMultiple),
+                          MakeDoubleChecker<double>(0.0))
+            .AddAttribute("ReorderWindowMinRttFloor",
+                          "Lower bound of the reorder window as a fraction of the windowed min RTT",
+                          DoubleValue(0.10),
+                          MakeDoubleAccessor(&TcpHarpCubicV6::m_reorderMinRttFloor),
+                          MakeDoubleChecker<double>(0.0))
+            .AddAttribute("ReorderWindowMinRttCap",
+                          "Upper bound of the reorder window as a fraction of the windowed min "
+                          "RTT; also the maximum extra delay before a real loss is detected",
+                          DoubleValue(0.25),
+                          MakeDoubleAccessor(&TcpHarpCubicV6::m_reorderMinRttCap),
+                          MakeDoubleChecker<double>(0.0))
+            .AddAttribute("MinRttFilterWindow",
+                          "Sliding window of the min RTT filter used by the reorder window",
+                          TimeValue(Seconds(10)),
+                          MakeTimeAccessor(&TcpHarpCubicV6::m_minRttFilterWindow),
+                          MakeTimeChecker())
+            .AddAttribute("ReorderTieRequiresRetxCoverage",
+                          "TieFix (ReorderWaitUndo only): a cumulative-ACK advance whose TSecr "
+                          "equals the 1 ms TSval of the recovery entry counts as counter-evidence "
+                          "only if it acknowledges a segment retransmitted in this recovery; "
+                          "otherwise it is neutral.  TSecr greater than the entry TSval stays "
+                          "counter-evidence.  False restores the original rule",
+                          BooleanValue(true),
+                          MakeBooleanAccessor(&TcpHarpCubicV6::m_tieNeedsRetx),
+                          MakeBooleanChecker())
+            .AddAttribute("UndoRestoresCubicState",
+                          "ReorderWaitUndo only: when a recovery ends undone, restore the CUBIC "
+                          "window-growth state (Wmax, epoch, K, origin) saved before the "
+                          "reduction.  False keeps the post-reduction state (original variant)",
+                          BooleanValue(true),
+                          MakeBooleanAccessor(&TcpHarpCubicV6::m_undoRestoreCubic),
+                          MakeBooleanChecker());
     return tid;
 }
 
@@ -130,7 +178,23 @@ TcpHarpCubicV6::TcpHarpCubicV6(const TcpHarpCubicV6& other)
       m_pendingGapThreshold(other.m_pendingGapThreshold),
       m_pendingRatio(other.m_pendingRatio),
       m_lateUpdateReady(other.m_lateUpdateReady),
-      m_lateSignal(other.m_lateSignal)
+      m_lateSignal(other.m_lateSignal),
+      m_reorderWaitUndo(other.m_reorderWaitUndo),
+      m_reorderQueueMultiple(other.m_reorderQueueMultiple),
+      m_reorderMinRttFloor(other.m_reorderMinRttFloor),
+      m_reorderMinRttCap(other.m_reorderMinRttCap),
+      m_minRttFilterWindow(other.m_minRttFilterWindow),
+      m_rttMinQueue(other.m_rttMinQueue),
+      m_lastCumAck(other.m_lastCumAck),
+      m_lastCumAckValid(other.m_lastCumAckValid),
+      m_deferActive(other.m_deferActive),
+      m_deferStartNs(other.m_deferStartNs),
+      m_deferUntilNs(other.m_deferUntilNs),
+      m_undo(other.m_undo),
+      m_undoTargetPending(other.m_undoTargetPending),
+      m_undoTarget(other.m_undoTarget),
+      m_tieNeedsRetx(other.m_tieNeedsRetx),
+      m_undoRestoreCubic(other.m_undoRestoreCubic)
 {
 }
 
@@ -428,6 +492,94 @@ TcpHarpCubicV6::ObserveAck(const TcpHeader& tcpHeader,
         }
     }
 
+    if (m_reorderWaitUndo)
+    {
+        const SequenceNumber32 ackNumber = tcpHeader.GetAckNumber();
+        if (!m_lastCumAckValid || ackNumber > m_lastCumAck)
+        {
+            m_lastCumAck = ackNumber;
+            m_lastCumAckValid = true;
+        }
+        // Undo test on every cumulative-ACK advance inside a tracked recovery:
+        // the receiver echoes the TSval of the last in-order segment, so a
+        // hole filled by the late original echoes a TSval older than the
+        // first retransmission; a hole filled by a retransmission does not.
+        if (m_undo.active && !m_undo.disabled && ackNumber > m_undo.lastCumAck)
+        {
+            m_undo.lastCumAck = ackNumber;
+            // Retransmitted segments newly covered by this advance.
+            bool coversRetx = false;
+            while (!m_undo.retx.empty() && *m_undo.retx.begin() < ackNumber)
+            {
+                coversRetx = true;
+                m_undo.retx.erase(m_undo.retx.begin());
+            }
+            bool tsValid = false;
+            uint32_t echo = 0;
+            if (tcpHeader.HasOption(TcpOption::TS))
+            {
+                const auto ts =
+                    DynamicCast<const TcpOptionTS>(tcpHeader.GetOption(TcpOption::TS));
+                if (ts)
+                {
+                    tsValid = true;
+                    echo = ts->GetEcho();
+                }
+            }
+            // TSval is a 32-bit millisecond clock: compare by signed
+            // difference so the test stays correct across its wraparound.
+            const int32_t tsDelta = static_cast<int32_t>(echo - m_undo.entryTsMs);
+            if (m_tieNeedsRetx && tsValid && tsDelta == 0 && !coversRetx &&
+                !m_undo.retxOverflow)
+            {
+                // 1 ms tie on an advance over segments never retransmitted in
+                // this recovery (originals sent in the entry millisecond):
+                // no information about the retransmissions.
+                ++m_undo.tieNeutral;
+            }
+            else if (tsValid && tsDelta < 0)
+            {
+                ++m_undo.evidence;
+                if (!m_undo.applied)
+                {
+                    m_undo.applied = true;
+                    m_undoTarget = m_undo.priorCwnd;
+                    m_undoTargetPending = true;
+                    NS_LOG_INFO("HarpV6Decision"
+                                << " classification=REORDER_UNDO"
+                                << " time_ns=" << nowNs
+                                << " ms_since_recovery="
+                                << static_cast<double>(nowNs - m_undo.entryNs) / 1e6
+                                << " echo_ms=" << echo << " entry_ts_ms=" << m_undo.entryTsMs
+                                << " prior_cwnd_segments=" << m_undo.priorCwnd / segmentSize
+                                << " normal_target_segments="
+                                << m_undo.normalTarget / segmentSize);
+                }
+            }
+            else
+            {
+                ++m_undo.counter;
+                m_undo.disabled = true;
+                // No further undo test in this recovery: stop tracking.
+                m_undo.retx.clear();
+                if (m_undo.applied && !m_undo.revoked)
+                {
+                    m_undo.revoked = true;
+                    m_undoTarget = m_undo.normalTarget;
+                    m_undoTargetPending = true;
+                    NS_LOG_INFO("HarpV6Decision"
+                                << " classification=REORDER_UNDO_REVOKED"
+                                << " time_ns=" << nowNs
+                                << " ms_since_recovery="
+                                << static_cast<double>(nowNs - m_undo.entryNs) / 1e6
+                                << " echo_ms=" << echo << " entry_ts_ms=" << m_undo.entryTsMs
+                                << " ts_valid=" << (tsValid ? 1 : 0)
+                                << " covers_retx=" << (coversRetx ? 1 : 0));
+                }
+            }
+        }
+    }
+
     if (receivedNewDataSignal || receivedNewAckSignal)
     {
         const SignalSelection signal = SelectRecentSignal(nowNs);
@@ -488,6 +640,21 @@ TcpHarpCubicV6::SelectNormalLossBeta(Ptr<const TcpSocketState> tcb,
 bool
 TcpHarpCubicV6::GetRecoveryTargetUpdate(Ptr<const TcpSocketState> tcb, uint32_t& target)
 {
+    if (m_reorderWaitUndo)
+    {
+        if (!m_undoTargetPending)
+        {
+            return false;
+        }
+        m_undoTargetPending = false;
+        if (tcb->m_congState != TcpSocketState::CA_RECOVERY)
+        {
+            return false;
+        }
+        target = std::max(m_undoTarget, 2 * tcb->m_segmentSize);
+        return true;
+    }
+
     const int64_t nowNs = Simulator::Now().GetNanoSeconds();
     ExpireTimedState(nowNs);
 
@@ -548,6 +715,11 @@ TcpHarpCubicV6::GetRecoveryTargetUpdate(Ptr<const TcpSocketState> tcb, uint32_t&
 uint32_t
 TcpHarpCubicV6::GetSsThresh(Ptr<const TcpSocketState> tcb, uint32_t bytesInFlight)
 {
+    if (m_reorderWaitUndo)
+    {
+        return GetSsThreshReorderVariant(tcb, bytesInFlight);
+    }
+
     const int64_t nowNs = Simulator::Now().GetNanoSeconds();
     const int64_t windowNs = m_handoverWindow.GetNanoSeconds();
     const uint32_t currentCwnd = tcb->m_cWnd;
@@ -730,6 +902,264 @@ TcpHarpCubicV6::GetSsThresh(Ptr<const TcpSocketState> tcb, uint32_t bytesInFligh
                 << " effective_beta=" << selectedNormalBeta
                 << " cwnd_segments=" << cwndSegments);
     return selectedNormalTarget;
+}
+
+Time
+TcpHarpCubicV6::GetWindowedMinRtt() const
+{
+    const int64_t nowNs = Simulator::Now().GetNanoSeconds();
+    const int64_t horizon = nowNs - m_minRttFilterWindow.GetNanoSeconds();
+    for (const auto& sample : m_rttMinQueue)
+    {
+        if (sample.first >= horizon)
+        {
+            return NanoSeconds(sample.second);
+        }
+    }
+    return m_rttMinQueue.empty() ? Time(0) : NanoSeconds(m_rttMinQueue.back().second);
+}
+
+Time
+TcpHarpCubicV6::GetReorderWindow(Ptr<const TcpSocketState> tcb, Time* minRtt, Time* qDelay) const
+{
+    Time mn = GetWindowedMinRtt();
+    if (!mn.IsStrictlyPositive() && tcb->m_minRtt != Time::Max())
+    {
+        mn = tcb->m_minRtt;
+    }
+    if (!mn.IsStrictlyPositive())
+    {
+        return Time(0);
+    }
+    const Time srtt = tcb->m_srtt.Get();
+    const Time q = srtt > mn ? srtt - mn : Time(0);
+    const double mnNs = static_cast<double>(mn.GetNanoSeconds());
+    const double w = std::clamp(m_reorderQueueMultiple * static_cast<double>(q.GetNanoSeconds()),
+                                m_reorderMinRttFloor * mnNs,
+                                std::max(m_reorderMinRttCap, m_reorderMinRttFloor) * mnNs);
+    if (minRtt)
+    {
+        *minRtt = mn;
+    }
+    if (qDelay)
+    {
+        *qDelay = q;
+    }
+    return NanoSeconds(static_cast<int64_t>(w));
+}
+
+Time
+TcpHarpCubicV6::GetLossDetectionDelay(Ptr<const TcpSocketState> tcb)
+{
+    if (!m_reorderWaitUndo)
+    {
+        return Time(0);
+    }
+    const int64_t nowNs = Simulator::Now().GetNanoSeconds();
+    const SignalSelection signal = SelectRecentSignal(nowNs);
+    if (!signal.valid)
+    {
+        return Time(0);
+    }
+    Time mn(0);
+    Time q(0);
+    const Time w = GetReorderWindow(tcb, &mn, &q);
+    if (!w.IsStrictlyPositive())
+    {
+        return Time(0);
+    }
+    m_deferActive = true;
+    m_deferStartNs = nowNs;
+    m_deferUntilNs = nowNs + w.GetNanoSeconds();
+    NS_LOG_INFO("HarpV6Decision"
+                << " classification=REORDER_DEFER"
+                << " time_ns=" << nowNs
+                << " direction="
+                << (signal.merged ? "DATA+ACK"
+                                  : (signal.direction == HandoverDirection::DATA_PATH ? "DATA" : "ACK"))
+                << " epoch=" << signal.epoch
+                << " time_since_signal_ms=" << static_cast<double>(nowNs - signal.timeNs) / 1e6
+                << " window_ms=" << static_cast<double>(w.GetNanoSeconds()) / 1e6
+                << " srtt_ms=" << static_cast<double>(tcb->m_srtt.Get().GetNanoSeconds()) / 1e6
+                << " min_rtt_ms=" << static_cast<double>(mn.GetNanoSeconds()) / 1e6
+                << " qdelay_ms=" << static_cast<double>(q.GetNanoSeconds()) / 1e6
+                << " ack_range_segments="
+                << (m_lastAckRangeValid ? static_cast<int64_t>(m_lastAckRangeSegments) : -1)
+                << " cwnd_segments=" << tcb->GetCwndInSegments());
+    return w;
+}
+
+void
+TcpHarpCubicV6::PktsAcked(Ptr<TcpSocketState> tcb, uint32_t segmentsAcked, const Time& rtt)
+{
+    TcpCubic::PktsAcked(tcb, segmentsAcked, rtt);
+    if (!m_reorderWaitUndo)
+    {
+        return;
+    }
+    const Time last = tcb->m_lastRtt.Get();
+    if (!last.IsStrictlyPositive())
+    {
+        return;
+    }
+    const int64_t nowNs = Simulator::Now().GetNanoSeconds();
+    const int64_t r = last.GetNanoSeconds();
+    while (!m_rttMinQueue.empty() && m_rttMinQueue.back().second >= r)
+    {
+        m_rttMinQueue.pop_back();
+    }
+    m_rttMinQueue.emplace_back(nowNs, r);
+    const int64_t horizon = nowNs - m_minRttFilterWindow.GetNanoSeconds();
+    while (m_rttMinQueue.size() > 1 && m_rttMinQueue.front().first < horizon)
+    {
+        m_rttMinQueue.pop_front();
+    }
+}
+
+void
+TcpHarpCubicV6::CongestionStateSet(Ptr<TcpSocketState> tcb,
+                                   const TcpSocketState::TcpCongState_t newState)
+{
+    TcpCubic::CongestionStateSet(tcb, newState);
+    if (!m_reorderWaitUndo)
+    {
+        return;
+    }
+    const int64_t nowNs = Simulator::Now().GetNanoSeconds();
+    if (newState == TcpSocketState::CA_OPEN || newState == TcpSocketState::CA_LOSS)
+    {
+        if (m_deferActive)
+        {
+            NS_LOG_INFO("HarpV6Decision"
+                        << " classification="
+                        << (newState == TcpSocketState::CA_OPEN ? "REORDER_ABSORBED"
+                                                                : "REORDER_DEFER_RTO")
+                        << " time_ns=" << nowNs
+                        << " waited_ms=" << static_cast<double>(nowNs - m_deferStartNs) / 1e6
+                        << " window_ms="
+                        << static_cast<double>(m_deferUntilNs - m_deferStartNs) / 1e6);
+            m_deferActive = false;
+        }
+        if (m_undo.active)
+        {
+            const char* outcome = newState == TcpSocketState::CA_LOSS
+                                      ? "RTO"
+                                      : (m_undo.applied ? (m_undo.revoked ? "UNDO_REVOKED" : "UNDONE")
+                                                        : "KEPT_CUT");
+            NS_LOG_INFO("HarpV6Decision"
+                        << " classification=REORDER_RECOVERY_END"
+                        << " time_ns=" << nowNs
+                        << " recovery_time_ns=" << m_undo.entryNs
+                        << " outcome=" << outcome
+                        << " waited=" << (m_undo.waited ? 1 : 0)
+                        << " evidence=" << m_undo.evidence
+                        << " counter=" << m_undo.counter
+                        << " tie_neutral=" << m_undo.tieNeutral
+                        << " cubic_restored="
+                        << ((newState == TcpSocketState::CA_OPEN && m_undo.applied &&
+                             !m_undo.revoked && m_undoRestoreCubic && m_undo.hasCubicPre)
+                                ? 1
+                                : 0)
+                        << " duration_ms=" << static_cast<double>(nowNs - m_undo.entryNs) / 1e6);
+            if (newState == TcpSocketState::CA_OPEN && m_undo.applied && !m_undo.revoked &&
+                m_undoRestoreCubic && m_undo.hasCubicPre)
+            {
+                // The reduction is undone for good: CUBIC continues as if the
+                // spurious loss had not happened.
+                RestoreGrowthState(m_undo.cubicPre);
+            }
+            m_undo = UndoState{};
+            m_undoTargetPending = false;
+        }
+    }
+}
+
+void
+TcpHarpCubicV6::NotifyRetransmit(Ptr<const TcpSocketState> tcb,
+                                 SequenceNumber32 seq,
+                                 uint32_t size)
+{
+    TcpCubic::NotifyRetransmit(tcb, seq, size);
+    if (!m_reorderWaitUndo || !m_undo.active || m_undo.disabled || m_undo.retxOverflow)
+    {
+        return;
+    }
+    // Keep every tracked sequence number within kRetxSpanLimit of the
+    // recovery's cumulative ACK (wrap-aware distance).
+    const int32_t span = static_cast<int32_t>(seq.GetValue() - m_undo.lastCumAck.GetValue());
+    if (span >= kRetxSpanLimit || span <= -kRetxSpanLimit)
+    {
+        m_undo.retxOverflow = true;
+        m_undo.retx.clear();
+        NS_LOG_INFO("HarpV6Decision"
+                    << " classification=REORDER_RETX_SPAN_OVERFLOW"
+                    << " time_ns=" << Simulator::Now().GetNanoSeconds()
+                    << " seq=" << seq << " cum_ack=" << m_undo.lastCumAck
+                    << " span_bytes=" << span);
+        return;
+    }
+    m_undo.retx.insert(seq);
+}
+
+uint32_t
+TcpHarpCubicV6::GetSsThreshReorderVariant(Ptr<const TcpSocketState> tcb, uint32_t bytesInFlight)
+{
+    const int64_t nowNs = Simulator::Now().GetNanoSeconds();
+    ExpireTimedState(nowNs);
+    ClearPendingRecovery();
+
+    const bool waited = m_deferActive;
+    const int64_t waitedNs = waited ? nowNs - m_deferStartNs : 0;
+    m_deferActive = false;
+    const SignalSelection signal = SelectRecentSignal(nowNs);
+
+    const double requestedNormalBeta = SelectNormalLossBeta(tcb, bytesInFlight);
+    const double selectedNormalBeta = std::isfinite(requestedNormalBeta)
+                                          ? std::clamp(requestedNormalBeta, 0.0, 1.0)
+                                          : m_normalBeta;
+    const bool fastRecovery = tcb->m_congState == TcpSocketState::CA_RECOVERY;
+    // Already tracking this recovery: this call is an RTO inside it; keep the
+    // record so that CongestionStateSet(CA_LOSS) reports it.
+    const bool rtoInsideRecovery = fastRecovery && m_undo.active;
+    const CubicGrowthState cubicPre = SaveGrowthState();
+
+    SetAttribute("Beta", DoubleValue(selectedNormalBeta));
+    const uint32_t target = TcpCubic::GetSsThresh(tcb, bytesInFlight);
+    SetAttribute("Beta", DoubleValue(m_normalBeta));
+
+    if (!rtoInsideRecovery)
+    {
+        m_undo = UndoState{};
+        m_undoTargetPending = false;
+    }
+    if (fastRecovery && !rtoInsideRecovery)
+    {
+        m_undo.active = true;
+        m_undo.entryTsMs = TcpOptionTS::NowToTsValue();
+        m_undo.lastCumAck = m_lastCumAck;
+        m_undo.priorCwnd = tcb->m_cWnd;
+        m_undo.normalTarget = target;
+        m_undo.entryNs = nowNs;
+        m_undo.waited = waited;
+        m_undo.cubicPre = cubicPre;
+        m_undo.hasCubicPre = true;
+    }
+
+    const char* classification =
+        waited ? "REORDER_WAIT_LOSS" : (signal.valid ? "REORDER_SIGNAL_NO_WAIT" : "NORMAL_LOSS");
+    NS_LOG_INFO("HarpV6Decision"
+                << " classification=" << classification
+                << " variant=reorder_wait_undo"
+                << " signal_available=" << (signal.valid ? 1 : 0)
+                << " waited_ms=" << static_cast<double>(waitedNs) / 1e6
+                << " ack_range_segments="
+                << (m_lastAckRangeValid ? static_cast<int64_t>(m_lastAckRangeSegments) : -1)
+                << " effective_beta=" << selectedNormalBeta
+                << " cwnd_segments=" << tcb->GetCwndInSegments()
+                << " target_segments=" << target / tcb->m_segmentSize
+                << " undo_tracked=" << (fastRecovery && !rtoInsideRecovery ? 1 : 0)
+                << " rto_inside_recovery=" << (rtoInsideRecovery ? 1 : 0));
+    return target;
 }
 
 Ptr<TcpCongestionOps>

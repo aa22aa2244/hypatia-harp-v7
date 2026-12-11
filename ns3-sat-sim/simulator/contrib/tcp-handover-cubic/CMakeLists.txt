@@ -32,5 +32,6 @@ build_lib(
       test/tcp-harp-cubic-v4-test-suite.cc
       test/tcp-harp-cubic-v5-test-suite.cc
       test/tcp-harp-cubic-v6-test-suite.cc
+      test/tcp-harp-cubic-v6r-test-suite.cc
       test/tcp-harp-cubic-v7-test-suite.cc
 )

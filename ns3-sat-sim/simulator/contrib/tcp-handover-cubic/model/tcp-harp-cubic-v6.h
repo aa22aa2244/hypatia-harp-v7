@@ -5,10 +5,13 @@
 #ifndef TCP_HARP_CUBIC_V6_H
 #define TCP_HARP_CUBIC_V6_H
 
+#include "ns3/sequence-number.h"
 #include "ns3/tcp-cubic.h"
 
 #include <cstdint>
 #include <deque>
+#include <set>
+#include <utility>
 #include <vector>
 
 namespace ns3
@@ -45,7 +48,27 @@ class TcpHarpCubicV6 : public TcpCubic
                     uint32_t cwndSegments) override;
     bool GetRecoveryTargetUpdate(Ptr<const TcpSocketState> tcb, uint32_t& target) override;
 
+    // Reorder-wait + undo variant (attribute ReorderWaitUndo, default off).
+    // With the attribute off these overrides only forward to TcpCubic and
+    // return the TcpCongestionOps default, so V6 behaves exactly as before.
+    Time GetLossDetectionDelay(Ptr<const TcpSocketState> tcb) override;
+    void PktsAcked(Ptr<TcpSocketState> tcb, uint32_t segmentsAcked, const Time& rtt) override;
+    void CongestionStateSet(Ptr<TcpSocketState> tcb,
+                            const TcpSocketState::TcpCongState_t newState) override;
+    void NotifyRetransmit(Ptr<const TcpSocketState> tcb,
+                          SequenceNumber32 seq,
+                          uint32_t size) override;
+
   protected:
+    /** Number of retransmitted sequence numbers tracked by the current undo record (tests). */
+    std::size_t GetUndoRetxTracked() const
+    {
+        return m_undo.retx.size();
+    }
+
+    /** Span limit (bytes above the recovery's cumulative ACK) of the retransmission tracker. */
+    static constexpr int32_t kRetxSpanLimit = 1 << 30;
+
     /**
      * Select the beta used only for a Recovery classified as normal by V6.
      *
@@ -133,6 +156,61 @@ class TcpHarpCubicV6 : public TcpCubic
 
     bool m_lateUpdateReady{false};
     SignalSelection m_lateSignal;
+
+    // ---- Reorder-wait + undo variant -------------------------------------
+    // Sender-side information only: HARP signals, ACK/SACK, TCP timestamps,
+    // RTT samples.  Window = QueueMultiple x (SRTT - windowed min RTT),
+    // clamped to [MinRttFloor, MinRttCap] x windowed min RTT.
+    struct UndoState
+    {
+        bool active{false};        // a fast-recovery episode is being tracked
+        bool applied{false};       // ssthresh was raised back to priorCwnd
+        bool revoked{false};       // counter-evidence after the undo -> back to normal
+        bool disabled{false};      // counter-evidence seen: no (further) undo
+        uint32_t entryTsMs{0};     // TSval of the first retransmission
+        SequenceNumber32 lastCumAck{0};
+        uint32_t priorCwnd{0};
+        uint32_t normalTarget{0};
+        uint32_t evidence{0};      // cum-ACK advances echoing a TSval < entryTsMs
+        uint32_t counter{0};       // cum-ACK advances echoing a TSval >= entryTsMs
+        int64_t entryNs{-1};
+        bool waited{false};
+        // TieFix: a cum-ACK advance echoing exactly entryTsMs (1 ms tie) that
+        // covers no segment retransmitted in this recovery carries no
+        // information about the retransmissions -> neutral.
+        uint32_t tieNeutral{0};          // tie advances ignored (no retransmission covered)
+        std::set<SequenceNumber32> retx; // retransmitted, not yet cumulatively ACKed
+        // Robustness: retransmission coverage is tracked only while every
+        // tracked sequence number stays within kRetxSpanLimit bytes of
+        // lastCumAck, so SequenceNumber32's half-range ordering is a strict
+        // weak ordering on the set.  Beyond it, coverage is unknown and a tie
+        // falls back to the conservative rule (counter-evidence).
+        bool retxOverflow{false};
+        bool hasCubicPre{false};
+        CubicGrowthState cubicPre;       // CUBIC growth state before the reduction
+    };
+
+    Time GetReorderWindow(Ptr<const TcpSocketState> tcb, Time* minRtt, Time* qDelay) const;
+    Time GetWindowedMinRtt() const;
+    uint32_t GetSsThreshReorderVariant(Ptr<const TcpSocketState> tcb, uint32_t bytesInFlight);
+
+    bool m_reorderWaitUndo{false};
+    double m_reorderQueueMultiple{1.5};
+    double m_reorderMinRttFloor{0.10};
+    double m_reorderMinRttCap{0.25};
+    Time m_minRttFilterWindow{Seconds(10)};
+
+    std::deque<std::pair<int64_t, int64_t>> m_rttMinQueue; // (time ns, rtt ns), monotonic
+    SequenceNumber32 m_lastCumAck{0};
+    bool m_lastCumAckValid{false};
+    bool m_deferActive{false};
+    int64_t m_deferStartNs{-1};
+    int64_t m_deferUntilNs{-1};
+    UndoState m_undo;
+    bool m_undoTargetPending{false};
+    uint32_t m_undoTarget{0};
+    bool m_tieNeedsRetx{true};    // attribute ReorderTieRequiresRetxCoverage
+    bool m_undoRestoreCubic{true}; // attribute UndoRestoresCubicState
 };
 
 } // namespace ns3

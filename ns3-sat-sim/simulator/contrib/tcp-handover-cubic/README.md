@@ -156,6 +156,90 @@ the detector (fixed ratio to adaptive gap) and ACK-path response (0.75 to the
 shared 0.85). The comparison therefore measures the complete V6 policy, not an
 isolated threshold-only change.
 
+## HARP-Cubic 6.0 ReorderWaitUndo variant (V6RT)
+
+`ReorderWaitUndo=true` switches `TcpHarpCubicV6` from the ACK-gap gate to a
+reorder-wait-and-undo policy. It is off by default; with the default value V6
+is byte-for-byte unchanged. "V6RT" refers to this variant with both
+corrections below enabled, which is their default once the variant is on.
+All inputs are sender-side: ACK/SACK, the TCP timestamp echo, the HARP mark,
+local time, RTT and cwnd.
+
+1. **Reorder wait.** When a hole would move the socket from CA_DISORDER into
+   fast recovery while a fresh HARP signal is present, the socket defers loss
+   detection once per hole by
+
+   ```text
+   window = clamp(ReorderWindowQueueMultiple * (SRTT - min_rtt),
+                  ReorderWindowMinRttFloor * min_rtt,
+                  ReorderWindowMinRttCap   * min_rtt)
+   ```
+
+   where `min_rtt` is a windowed minimum over `MinRttFilterWindow`. If the
+   hole is still open when the window ends, the socket enters recovery as
+   usual. Pure handover reordering that is filled inside the window therefore
+   never enters recovery.
+2. **Undo.** A fast recovery always starts with the normal CUBIC reduction
+   (no 0.85 handover beta and no gap gate in this mode). Each cumulative-ACK
+   advance inside the recovery is tested against the TSval of the recovery
+   entry. An older echo is evidence that the hole was filled by the late
+   original rather than by the retransmission. The first piece of evidence
+   raises the PRR target back to the pre-recovery cwnd. A newer echo is
+   counter-evidence: it revokes the undo and returns to the normal reduction
+   target, and no further test runs in that recovery. An RTO (CA_LOSS) never
+   undoes.
+3. **TieFix (`ReorderTieRequiresRetxCoverage`).** With 1 ms timestamps, an
+   echo can equal the entry TSval even though the original arrived late. Such
+   a tie is neutral unless the cumulative ACK covers a segment retransmitted in
+   this recovery; only then is it counter-evidence. The retransmitted sequence
+   numbers come from the `NotifyRetransmit` hook. Timestamp comparisons use the
+   wrap-aware signed difference `int32(echo - entry)`. Tracking stops after
+   counter-evidence. A guard on the retransmission span (2^30 bytes) disables
+   the tie exception for that recovery, so the conservative rule applies.
+4. **CUBIC state restore (`UndoRestoresCubicState`).** CUBIC's growth state
+   (Wmax, epoch, K, origin) is saved before the reduction. It is restored only
+   when the recovery ends undone in CA_OPEN, so an undone recovery does not
+   leave CUBIC on a post-loss growth curve.
+
+Attributes (all on `ns3::TcpHarpCubicV6`):
+
+| Attribute | Default | Meaning |
+| --- | ---: | --- |
+| `ReorderWaitUndo` | `false` | Enables the reorder-wait/undo variant |
+| `ReorderWindowQueueMultiple` | `1.5` | Reorder window as a multiple of the queueing delay `SRTT - min_rtt` |
+| `ReorderWindowMinRttFloor` | `0.10` | Lower bound of the window, as a fraction of `min_rtt` |
+| `ReorderWindowMinRttCap` | `0.25` | Upper bound of the window, as a fraction of `min_rtt`; also the maximum extra loss-detection delay |
+| `MinRttFilterWindow` | `10s` | Sliding window of the min-RTT filter |
+| `ReorderTieRequiresRetxCoverage` | `true` | TieFix; `false` restores the original tie rule (a tie is always counter-evidence) |
+| `UndoRestoresCubicState` | `true` | Restore CUBIC growth state on a final undo; `false` keeps the post-reduction state |
+
+The last two attributes act only when `ReorderWaitUndo=true`. The variant
+needs the core hooks from `ns-3.45-harp-v6r-reorder-undo.patch`:
+`TcpCongestionOps::GetLossDetectionDelay` and
+`TcpCongestionOps::NotifyRetransmit`, the socket-side deferral in
+`TcpSocketBase`, and `TcpCubic::SaveGrowthState` / `RestoreGrowthState`. All
+default to no-ops, so other congestion controls are unaffected.
+
+Enable V6RT (with `tcp_socket_type=TcpHarpCubicV6` and the usual V5/V6
+packet-marking attributes):
+
+```bash
+./ns3 run "main_satnet --run_dir=RUN_DIR \
+  --ns3::TcpL4Protocol::RecoveryType=ns3::TcpPrrRecovery \
+  --ns3::ArbiterSingleForward::EnableHarpV5PacketMarking=true \
+  --ns3::TcpHarpCubicV6::ReorderWaitUndo=true \
+  --ns3::TcpHarpCubicV6::ReorderTieRequiresRetxCoverage=true \
+  --ns3::TcpHarpCubicV6::UndoRestoresCubicState=true"
+```
+
+To reproduce the original variant without TieFix or the CUBIC restore, set the
+last two attributes to `false`. Decisions are logged by `TcpHarpCubicV6` as
+`HarpV6Decision` lines, for example `REORDER_DEFER`, `REORDER_WAIT_LOSS`,
+`REORDER_UNDO_REVOKED`, and `REORDER_RECOVERY_END`. A recovery ends as
+`UNDONE`, `UNDO_REVOKED` or `KEPT_CUT`, and the line also carries
+`tie_neutral=` and `cubic_restored=`.
+The unit tests are in the `tcp-harp-cubic-v6r` suite.
+
 ## HARP-Cubic 7.0
 
 V7 derives from V6 and keeps its packet-carried signal, adaptive ACK-gap gate,
@@ -184,6 +268,7 @@ the following integration patches automatically and only once:
 
 - `ns-3.45-tcp-cubic-loss-hook.patch`
 - `ns-3.45-harp-core.patch`
+- `ns-3.45-harp-v6r-reorder-undo.patch`
 - `basic-sim-per-flow-tcp.patch`
 
 The module-local `patches/ns3-ack-observer-hook.patch` is a limited porting
@@ -322,6 +407,12 @@ required outside it:
    learns the event only from an ACK it actually receives. V6 does not add
    another routing callback or modify the packet format. V7 inherits that path
    unchanged and adds no simulator drop-cause callback.
+5. For the V6 `ReorderWaitUndo` variant, `TcpSocketBase` asks
+   `TcpCongestionOps::GetLossDetectionDelay` before entering fast recovery and
+   calls `TcpCongestionOps::NotifyRetransmit` for every retransmitted segment;
+   `TcpCubic` exposes `SaveGrowthState` / `RestoreGrowthState`. These hooks come
+   from `ns-3.45-harp-v6r-reorder-undo.patch`. With their defaults, other
+   congestion controls behave as before.
 
 The endpoint IDs in the current handover hook are `1584` and `1585`, matching
 the two-ground-station Starlink scenarios used by this experiment.
