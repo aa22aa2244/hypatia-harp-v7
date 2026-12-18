@@ -52,6 +52,7 @@ class TcpHarpCubicV6 : public TcpCubic
     // With the attribute off these overrides only forward to TcpCubic and
     // return the TcpCongestionOps default, so V6 behaves exactly as before.
     Time GetLossDetectionDelay(Ptr<const TcpSocketState> tcb) override;
+    bool HoldNewDataDuringLossDefer() const override;
     void PktsAcked(Ptr<TcpSocketState> tcb, uint32_t segmentsAcked, const Time& rtt) override;
     void CongestionStateSet(Ptr<TcpSocketState> tcb,
                             const TcpSocketState::TcpCongState_t newState) override;
@@ -211,6 +212,10 @@ class TcpHarpCubicV6 : public TcpCubic
     uint32_t m_undoTarget{0};
     bool m_tieNeedsRetx{true};    // attribute ReorderTieRequiresRetxCoverage
     bool m_undoRestoreCubic{true}; // attribute UndoRestoresCubicState
+    // V6RT v2 (ReorderWaitUndo only)
+    double m_deferMaxSignalAge{0.75}; // attribute ReorderDeferMaxSignalAge (x min RTT; <= 0: no limit)
+    bool m_deferHoldNewData{true};    // attribute DeferSuppressesNewData
+    bool m_undoNeedsSignal{true};     // attribute UndoRequiresHarpSignal
 };
 
 } // namespace ns3

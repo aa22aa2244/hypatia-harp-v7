@@ -1,8 +1,8 @@
 diff --git a/src/internet/model/tcp-congestion-ops.h b/src/internet/model/tcp-congestion-ops.h
-index 351a4c9..df45cbf 100644
+index 351a4c9..19add93 100644
 --- a/src/internet/model/tcp-congestion-ops.h
 +++ b/src/internet/model/tcp-congestion-ops.h
-@@ -154,6 +154,40 @@ class TcpCongestionOps : public Object
+@@ -154,6 +154,55 @@ class TcpCongestionOps : public Object
          return false;
      }
  
@@ -21,6 +21,21 @@ index 351a4c9..df45cbf 100644
 +    virtual Time GetLossDetectionDelay(Ptr<const TcpSocketState> tcb [[maybe_unused]])
 +    {
 +        return Time(0);
++    }
++
++    /**
++     * Optional: send no new data while a loss-detection deferral
++     * (GetLossDetectionDelay) is pending.
++     *
++     * Queried by the socket only while a deferral is pending.  The default
++     * (false) keeps sending under the unchanged cwnd, with the segments the
++     * scoreboard calls lost still counted as in flight.
++     *
++     * @return true to hold new data during a pending deferral
++     */
++    virtual bool HoldNewDataDuringLossDefer() const
++    {
++        return false;
 +    }
 +
 +    /**
@@ -116,7 +131,7 @@ index d3c1ffc..bd64a1b 100644
      bool m_fastConvergence; //!< Enable or disable fast convergence algorithm
      bool m_tcpFriendliness; //!< Enable or disable TCP-friendliness heuristic
 diff --git a/src/internet/model/tcp-socket-base.cc b/src/internet/model/tcp-socket-base.cc
-index 604a5f1..7f40577 100644
+index 604a5f1..80fa380 100644
 --- a/src/internet/model/tcp-socket-base.cc
 +++ b/src/internet/model/tcp-socket-base.cc
 @@ -1739,6 +1739,60 @@ TcpSocketBase::EnterRecovery(uint32_t currentDelivered)
@@ -251,21 +266,49 @@ index 604a5f1..7f40577 100644
              // It's time to transmit, but before do silly window and Nagle's check
              uint32_t availableData = m_txBuffer->SizeFromSequence(next);
  
-@@ -3593,6 +3673,13 @@ TcpSocketBase::AvailableWindow() const
- {
-     uint32_t win = Window();             // Number of bytes allowed to be outstanding
-     uint32_t inflight = BytesInFlight(); // Number of outstanding bytes
-+    if (m_lossDeferEvent.IsPending())
+@@ -3588,12 +3668,40 @@ TcpSocketBase::Window() const
+     return std::min(m_rWnd.Get(), m_tcb->m_cWnd.Get());
+ }
+ 
++uint32_t
++TcpSocketBase::ComputeAvailableWindow(uint32_t window,
++                                      uint32_t inflight,
++                                      uint32_t lost,
++                                      bool deferPending,
++                                      bool holdNewData)
++{
++    if (deferPending)
 +    {
++        if (holdNewData)
++        {
++            // The congestion control asked to send nothing while it waits:
++            // a queue that is overflowing can drain during the deferral.
++            return 0;
++        }
 +        // During a loss-detection deferral, segments the scoreboard calls
 +        // "lost" are still treated as in flight: they may only be reordered,
 +        // so they must not free window for extra new data.
-+        inflight += m_txBuffer->GetLost();
++        inflight += lost;
 +    }
-     return (inflight > win) ? 0 : win - inflight;
++    return (inflight > window) ? 0 : window - inflight;
++}
++
+ uint32_t
+ TcpSocketBase::AvailableWindow() const
+ {
+     uint32_t win = Window();             // Number of bytes allowed to be outstanding
+     uint32_t inflight = BytesInFlight(); // Number of outstanding bytes
+-    return (inflight > win) ? 0 : win - inflight;
++    const bool deferPending = m_lossDeferEvent.IsPending();
++    return ComputeAvailableWindow(win,
++                                  inflight,
++                                  deferPending ? m_txBuffer->GetLost() : 0,
++                                  deferPending,
++                                  deferPending && m_congestionControl->HoldNewDataDuringLossDefer());
  }
  
-@@ -4154,6 +4241,7 @@ TcpSocketBase::CancelAllTimers()
+ uint16_t
+@@ -4154,6 +4262,7 @@ TcpSocketBase::CancelAllTimers()
      m_timewaitEvent.Cancel();
      m_sendPendingDataEvent.Cancel();
      m_pacingTimer.Cancel();
@@ -274,10 +317,40 @@ index 604a5f1..7f40577 100644
  
  /* Move TCP to Time_Wait state and schedule a transition to Closed state */
 diff --git a/src/internet/model/tcp-socket-base.h b/src/internet/model/tcp-socket-base.h
-index 8aff8ea..f7d42c7 100644
+index 8aff8ea..5c41fb1 100644
 --- a/src/internet/model/tcp-socket-base.h
 +++ b/src/internet/model/tcp-socket-base.h
-@@ -1152,6 +1152,20 @@ class TcpSocketBase : public TcpSocket
+@@ -215,6 +215,29 @@ class TcpSocketBase : public TcpSocket
+      */
+     static TypeId GetTypeId();
+ 
++    /**
++     * @brief Unfilled portion of the window, including the loss-detection
++     * deferral rules (pure function, used by AvailableWindow and by tests).
++     *
++     * Outside a deferral it is max(0, window - inflight).  During a deferral
++     * (deferPending) segments the scoreboard calls "lost" are still counted
++     * as in flight (they may only be reordered); when the congestion control
++     * asks to hold new data (holdNewData, see
++     * TcpCongestionOps::HoldNewDataDuringLossDefer) nothing may be sent.
++     *
++     * @param window min(cwnd, rwnd) in bytes
++     * @param inflight bytes in flight (scoreboard pipe)
++     * @param lost bytes the scoreboard marks as lost
++     * @param deferPending a loss-detection deferral is pending
++     * @param holdNewData the congestion control holds new data during deferrals
++     * @return number of bytes that may be sent
++     */
++    static uint32_t ComputeAvailableWindow(uint32_t window,
++                                           uint32_t inflight,
++                                           uint32_t lost,
++                                           bool deferPending,
++                                           bool holdNewData);
++
+     /**
+      * @brief TcpGeneralTest friend class (for tests).
+      * @relates TcpGeneralTest
+@@ -1152,6 +1175,20 @@ class TcpSocketBase : public TcpSocket
       */
      void EnterRecovery(uint32_t currentDelivered);
  
@@ -298,7 +371,7 @@ index 8aff8ea..f7d42c7 100644
      /**
       * @brief An RTO event happened
       */
-@@ -1439,6 +1453,11 @@ class TcpSocketBase : public TcpSocket
+@@ -1439,6 +1476,11 @@ class TcpSocketBase : public TcpSocket
      uint32_t m_retxThresh{3};    //!< Fast Retransmit threshold
      bool m_limitedTx{true};      //!< perform limited transmit
  

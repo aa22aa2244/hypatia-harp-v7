@@ -160,8 +160,9 @@ isolated threshold-only change.
 
 `ReorderWaitUndo=true` switches `TcpHarpCubicV6` from the ACK-gap gate to a
 reorder-wait-and-undo policy. It is off by default; with the default value V6
-is byte-for-byte unchanged. "V6RT" refers to this variant with both
-corrections below enabled, which is their default once the variant is on.
+is byte-for-byte unchanged. "V6RT" refers to this variant with the
+corrections (3–4) and v2 guards (5–7) below enabled, which is their default
+once the variant is on.
 All inputs are sender-side: ACK/SACK, the TCP timestamp echo, the HARP mark,
 local time, RTT and cwnd.
 
@@ -201,6 +202,27 @@ local time, RTT and cwnd.
    when the recovery ends undone in CA_OPEN, so an undone recovery does not
    leave CUBIC on a post-loss growth curve.
 
+V6RT v2 adds three guards. They are on by default once `ReorderWaitUndo=true`:
+
+5. **Signal age (`ReorderDeferMaxSignalAge`).** The reorder wait starts only
+   when `now - signal_time <= ReorderDeferMaxSignalAge * min_rtt`. A deferral
+   that starts late after the signal tends to coincide with queue overflow
+   rather than reordering. In that case the hole goes straight to recovery and
+   the decision is logged as `REORDER_DEFER_SKIPPED_SIGNAL_AGE`. A value
+   `<= 0` removes the limit.
+6. **Hold new data (`DeferSuppressesNewData`).** While a deferral is pending,
+   `TcpSocketBase::AvailableWindow()` returns 0 (core hook
+   `TcpCongestionOps::HoldNewDataDuringLossDefer`), so limited transmit cannot
+   push more new data into an overflowing queue. With `false`, the socket keeps
+   the v1 rule and counts lost bytes as in flight during the deferral.
+7. **Undo needs a HARP signal (`UndoRequiresHarpSignal`).** A recovery is
+   tracked for undo only if it followed a deferral or a valid HARP signal was
+   present at entry. This stops undo of recoveries without a handover signal,
+   most of which are ns-3 recovery re-entries (a duplicate retransmission sent
+   right after the previous recovery ends). Undoing them let V6RT take
+   bandwidth from co-existing CUBIC flows. The cost is that mid-path ISL
+   changes, which carry no HARP mark, are no longer undone.
+
 Attributes (all on `ns3::TcpHarpCubicV6`):
 
 | Attribute | Default | Meaning |
@@ -212,11 +234,15 @@ Attributes (all on `ns3::TcpHarpCubicV6`):
 | `MinRttFilterWindow` | `10s` | Sliding window of the min-RTT filter |
 | `ReorderTieRequiresRetxCoverage` | `true` | TieFix; `false` restores the original tie rule (a tie is always counter-evidence) |
 | `UndoRestoresCubicState` | `true` | Restore CUBIC growth state on a final undo; `false` keeps the post-reduction state |
+| `ReorderDeferMaxSignalAge` | `0.75` | v2: maximum signal age at the start of a deferral, as a fraction of `min_rtt`; `<= 0` disables the limit |
+| `DeferSuppressesNewData` | `true` | v2: send no new data while a deferral is pending; `false` keeps the v1 in-flight rule |
+| `UndoRequiresHarpSignal` | `true` | v2: track undo only after a deferral or with a valid HARP signal; `false` restores the v1 rule |
 
-The last two attributes act only when `ReorderWaitUndo=true`. The variant
+All attributes after `MinRttFilterWindow` act only when `ReorderWaitUndo=true`. The variant
 needs the core hooks from `ns-3.45-harp-v6r-reorder-undo.patch`:
-`TcpCongestionOps::GetLossDetectionDelay` and
-`TcpCongestionOps::NotifyRetransmit`, the socket-side deferral in
+`TcpCongestionOps::GetLossDetectionDelay`,
+`TcpCongestionOps::NotifyRetransmit` and
+`TcpCongestionOps::HoldNewDataDuringLossDefer`, the socket-side deferral in
 `TcpSocketBase`, and `TcpCubic::SaveGrowthState` / `RestoreGrowthState`. All
 default to no-ops, so other congestion controls are unaffected.
 
@@ -232,13 +258,43 @@ packet-marking attributes):
   --ns3::TcpHarpCubicV6::UndoRestoresCubicState=true"
 ```
 
-To reproduce the original variant without TieFix or the CUBIC restore, set the
-last two attributes to `false`. Decisions are logged by `TcpHarpCubicV6` as
+The v2 guards are on by default. To reproduce V6RT v1, add
+`--ns3::TcpHarpCubicV6::ReorderDeferMaxSignalAge=0`,
+`--ns3::TcpHarpCubicV6::DeferSuppressesNewData=false` and
+`--ns3::TcpHarpCubicV6::UndoRequiresHarpSignal=false`. This reproduces v1
+byte for byte. To reproduce the original variant without TieFix or the CUBIC
+restore, also set `ReorderTieRequiresRetxCoverage` and
+`UndoRestoresCubicState` to `false`. Decisions are logged by `TcpHarpCubicV6` as
 `HarpV6Decision` lines, for example `REORDER_DEFER`, `REORDER_WAIT_LOSS`,
-`REORDER_UNDO_REVOKED`, and `REORDER_RECOVERY_END`. A recovery ends as
+`REORDER_UNDO_REVOKED`, `REORDER_DEFER_SKIPPED_SIGNAL_AGE` and
+`REORDER_RECOVERY_END`. A recovery ends as
 `UNDONE`, `UNDO_REVOKED` or `KEPT_CUT`, and the line also carries
 `tie_neutral=` and `cubic_restored=`.
 The unit tests are in the `tcp-harp-cubic-v6r` suite.
+
+Validation summary for V6RT v2 with default attributes:
+- Setup: Hypatia asia_europe, 5 flows, 1800 s, p0–p3.
+- Values are total throughput, paired difference, mean ± sd, n=4. Random
+  loss is off.
+- The final false-protection count is 0 in every group. Old V6 has 27–44 %.
+
+| Group | v2 − CUBIC (Mbit/s) | v2 − V6 (Mbit/s) | RTO after a defer timeout vs other recoveries |
+| --- | ---: | ---: | --- |
+| G0 Starlink 550, queue 500 | +6.85 ± 3.26 | +3.47 ± 1.14 | 48.1 % vs 5.3 % |
+| G1 Kuiper 630, queue 500 | +9.80 ± 3.26 | +5.59 ± 4.56 | 17.5 % vs 10.2 % |
+| G2 Starlink 550, queue 150 | +3.43 ± 4.33 | +3.78 ± 4.46 | 46.1 % vs 4.6 % |
+| G3 Starlink 550, TCP pacing | +11.13 ± 3.66 | +8.27 ± 3.56 | 3.9 % vs 4.7 % |
+
+- **Kuiper:** the absolute-gap AUC is 0.494, so V6's gap gate cannot separate
+  reordering from loss there. On Kuiper, V6 misses 23.5 signalled
+  pure-reorder recoveries per run; V6RT v2 misses 0.
+- **Shallow queue (G2), not paced:** every defer timeout is a real loss
+  (41.75 per run), and 46 % of them end in an RTO. Even so, total RTO matches
+  CUBIC (70.2 vs 73.2) and is 16.5 ± 6.6 per run lower than V6.
+- **TCP pacing:** this effect does not appear. In G3 pacing was enabled with
+  `NS_ATTRIBUTE_DEFAULT=ns3::TcpSocketState::EnablePacing=true`, because
+  basic-sim's `TcpOptimizer` overrides the command-line value. The pacing
+  ratios are the ns-3 defaults.
 
 ## HARP-Cubic 7.0
 
