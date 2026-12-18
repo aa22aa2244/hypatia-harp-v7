@@ -130,6 +130,33 @@ TcpHarpCubicV6::GetTypeId()
                           "reduction.  False keeps the post-reduction state (original variant)",
                           BooleanValue(true),
                           MakeBooleanAccessor(&TcpHarpCubicV6::m_undoRestoreCubic),
+                          MakeBooleanChecker())
+            .AddAttribute("ReorderDeferMaxSignalAge",
+                          "V6RT v2 (ReorderWaitUndo only): defer loss detection only while the "
+                          "HARP signal is at most this many windowed min RTTs old; a hole seen "
+                          "later is not handover reordering (the reordered packets were in flight "
+                          "at the path change) and enters recovery at once.  A value <= 0 "
+                          "removes the limit (V6RT v1 behaviour)",
+                          DoubleValue(0.75),
+                          MakeDoubleAccessor(&TcpHarpCubicV6::m_deferMaxSignalAge),
+                          MakeDoubleChecker<double>())
+            .AddAttribute("DeferSuppressesNewData",
+                          "V6RT v2 (ReorderWaitUndo only): while a loss-detection deferral is "
+                          "pending the socket sends no new data, so an overflowing queue can "
+                          "drain instead of being refilled under the unchanged cwnd.  False keeps "
+                          "the V6RT v1 behaviour (send under the unchanged cwnd, segments marked "
+                          "lost still counted as in flight)",
+                          BooleanValue(true),
+                          MakeBooleanAccessor(&TcpHarpCubicV6::m_deferHoldNewData),
+                          MakeBooleanChecker())
+            .AddAttribute("UndoRequiresHarpSignal",
+                          "V6RT v2 (ReorderWaitUndo only): track a fast recovery for undo only "
+                          "if it follows a loss-detection deferral or a HARP signal is valid at "
+                          "its entry; recoveries without any handover signal are plain CUBIC "
+                          "recoveries.  False keeps the V6RT v1 behaviour (every fast recovery "
+                          "may be undone)",
+                          BooleanValue(true),
+                          MakeBooleanAccessor(&TcpHarpCubicV6::m_undoNeedsSignal),
                           MakeBooleanChecker());
     return tid;
 }
@@ -194,7 +221,10 @@ TcpHarpCubicV6::TcpHarpCubicV6(const TcpHarpCubicV6& other)
       m_undoTargetPending(other.m_undoTargetPending),
       m_undoTarget(other.m_undoTarget),
       m_tieNeedsRetx(other.m_tieNeedsRetx),
-      m_undoRestoreCubic(other.m_undoRestoreCubic)
+      m_undoRestoreCubic(other.m_undoRestoreCubic),
+      m_deferMaxSignalAge(other.m_deferMaxSignalAge),
+      m_deferHoldNewData(other.m_deferHoldNewData),
+      m_undoNeedsSignal(other.m_undoNeedsSignal)
 {
 }
 
@@ -968,6 +998,24 @@ TcpHarpCubicV6::GetLossDetectionDelay(Ptr<const TcpSocketState> tcb)
     {
         return Time(0);
     }
+    const int64_t signalAgeNs = nowNs - signal.timeNs;
+    if (m_deferMaxSignalAge > 0.0 &&
+        static_cast<double>(signalAgeNs) >
+            m_deferMaxSignalAge * static_cast<double>(mn.GetNanoSeconds()))
+    {
+        // The packets reordered by a path change were in flight at the
+        // change, so their holes appear soon after the signal.  An older
+        // signal does not explain this hole: enter recovery at once.
+        NS_LOG_INFO("HarpV6Decision"
+                    << " classification=REORDER_DEFER_SKIPPED_SIGNAL_AGE"
+                    << " time_ns=" << nowNs
+                    << " time_since_signal_ms=" << static_cast<double>(signalAgeNs) / 1e6
+                    << " max_age_ms="
+                    << m_deferMaxSignalAge * static_cast<double>(mn.GetNanoSeconds()) / 1e6
+                    << " min_rtt_ms=" << static_cast<double>(mn.GetNanoSeconds()) / 1e6
+                    << " cwnd_segments=" << tcb->GetCwndInSegments());
+        return Time(0);
+    }
     m_deferActive = true;
     m_deferStartNs = nowNs;
     m_deferUntilNs = nowNs + w.GetNanoSeconds();
@@ -987,6 +1035,12 @@ TcpHarpCubicV6::GetLossDetectionDelay(Ptr<const TcpSocketState> tcb)
                 << (m_lastAckRangeValid ? static_cast<int64_t>(m_lastAckRangeSegments) : -1)
                 << " cwnd_segments=" << tcb->GetCwndInSegments());
     return w;
+}
+
+bool
+TcpHarpCubicV6::HoldNewDataDuringLossDefer() const
+{
+    return m_reorderWaitUndo && m_deferHoldNewData;
 }
 
 void
@@ -1132,7 +1186,11 @@ TcpHarpCubicV6::GetSsThreshReorderVariant(Ptr<const TcpSocketState> tcb, uint32_
         m_undo = UndoState{};
         m_undoTargetPending = false;
     }
-    if (fastRecovery && !rtoInsideRecovery)
+    // v2: without a deferral or a valid HARP signal at entry the recovery is
+    // not a handover candidate and is never undone.
+    const bool undoCandidate = !m_undoNeedsSignal || waited || signal.valid;
+    const bool trackUndo = fastRecovery && !rtoInsideRecovery && undoCandidate;
+    if (trackUndo)
     {
         m_undo.active = true;
         m_undo.entryTsMs = TcpOptionTS::NowToTsValue();
@@ -1157,7 +1215,7 @@ TcpHarpCubicV6::GetSsThreshReorderVariant(Ptr<const TcpSocketState> tcb, uint32_
                 << " effective_beta=" << selectedNormalBeta
                 << " cwnd_segments=" << tcb->GetCwndInSegments()
                 << " target_segments=" << target / tcb->m_segmentSize
-                << " undo_tracked=" << (fastRecovery && !rtoInsideRecovery ? 1 : 0)
+                << " undo_tracked=" << (trackUndo ? 1 : 0)
                 << " rto_inside_recovery=" << (rtoInsideRecovery ? 1 : 0));
     return target;
 }

@@ -11,6 +11,12 @@
  *  - Robustness: the TSval test is wrap-aware (32-bit millisecond clock), the
  *    retransmission tracker stops after counter-evidence, is bounded in span
  *    and stays correctly ordered across a 32-bit sequence-number wrap.
+ *  - V6RT v2: ReorderDeferMaxSignalAge (no deferral for a hole seen more than
+ *    age x min RTT after the HARP signal), DeferSuppressesNewData (no new data
+ *    while a deferral is pending) and UndoRequiresHarpSignal (a recovery
+ *    without a deferral or a valid signal at entry is never undone).
+ *    The undo-rule tests above pin UndoRequiresHarpSignal=false: their entry
+ *    ACKs carry no HARP signal on purpose (v1 undo rule).
  */
 
 #include "ns3/boolean.h"
@@ -20,6 +26,8 @@
 #include "ns3/tcp-header.h"
 #include "ns3/tcp-option-harp.h"
 #include "ns3/tcp-option-ts.h"
+#include "ns3/tcp-socket-base.h"
+#include "ns3/double.h"
 #include "ns3/test.h"
 
 namespace ns3
@@ -101,7 +109,26 @@ MakeVariant(bool tieFix, bool restore)
     v->SetAttribute("ReorderWaitUndo", BooleanValue(true));
     v->SetAttribute("ReorderTieRequiresRetxCoverage", BooleanValue(tieFix));
     v->SetAttribute("UndoRestoresCubicState", BooleanValue(restore));
+    v->SetAttribute("UndoRequiresHarpSignal", BooleanValue(false));
     return v;
+}
+
+/** V6RT v2 defaults (all three v2 attributes at their default values). */
+Ptr<V6rProbe>
+MakeV2()
+{
+    Ptr<V6rProbe> v = CreateObject<V6rProbe>();
+    v->SetAttribute("ReorderWaitUndo", BooleanValue(true));
+    return v;
+}
+
+/** Feed one RTT sample so the windowed min RTT is minRtt; SRTT = srtt. */
+void
+SetRtt(Ptr<V6rProbe> v, Ptr<TcpSocketState> tcb, Time minRtt, Time srtt)
+{
+    tcb->m_lastRtt = minRtt;
+    v->PktsAcked(tcb, 1, minRtt);
+    tcb->m_srtt = srtt;
 }
 
 } // namespace
@@ -414,7 +441,8 @@ class V6rDisabledUnchangedTest : public TestCase
 {
   public:
     V6rDisabledUnchangedTest()
-        : TestCase("V6R off: TieFix and restore attributes and retransmit hook leave V6 unchanged")
+        : TestCase("V6R off: TieFix, restore and v2 attributes and the retransmit hook leave V6 "
+                   "unchanged")
     {
     }
 
@@ -452,6 +480,15 @@ class V6rDisabledUnchangedTest : public TestCase
         m_b = CreateObject<V6rProbe>();
         m_b->SetAttribute("ReorderTieRequiresRetxCoverage", BooleanValue(false));
         m_b->SetAttribute("UndoRestoresCubicState", BooleanValue(false));
+        m_b->SetAttribute("ReorderDeferMaxSignalAge", DoubleValue(0.0));
+        m_b->SetAttribute("DeferSuppressesNewData", BooleanValue(false));
+        m_b->SetAttribute("UndoRequiresHarpSignal", BooleanValue(false));
+        NS_TEST_ASSERT_MSG_EQ(m_a->HoldNewDataDuringLossDefer(),
+                              false,
+                              "V6 (variant off) must never hold new data");
+        NS_TEST_ASSERT_MSG_EQ(m_b->HoldNewDataDuringLossDefer(),
+                              false,
+                              "V6 (variant off) must never hold new data");
         Simulator::Schedule(Seconds(10) + MicroSeconds(300), &V6rDisabledUnchangedTest::Step, this);
         Simulator::Run();
         Simulator::Destroy();
@@ -728,6 +765,217 @@ class V6rSeqWrapTrackingTest : public TestCase
     Ptr<V6rProbe> m_v;
 };
 
+/**
+ * v2 ReorderDeferMaxSignalAge.  Min RTT 70 ms, SRTT 90 ms: reorder window
+ * clamp(1.5 x 20, 7, 17.5) = 17.5 ms.  HARP signal at t0; loss detection is
+ * asked for at t0 + askMs.  With maxAge = 0.75 the limit is 52.5 ms.
+ */
+class V6rSignalAgeTest : public TestCase
+{
+  public:
+    V6rSignalAgeTest(std::string name, double maxAge, int64_t askMs, bool expectDefer)
+        : TestCase(name),
+          m_maxAge(maxAge),
+          m_askMs(askMs),
+          m_expectDefer(expectDefer)
+    {
+    }
+
+  private:
+    void Rtt()
+    {
+        SetRtt(m_v, m_tcb, MilliSeconds(70), MilliSeconds(90));
+    }
+
+    void Signal()
+    {
+        m_v->ObserveAck(TsAck(1000, 9990, true), m_tcb->m_segmentSize, m_tcb->GetCwndInSegments());
+    }
+
+    void Ask()
+    {
+        const Time d = m_v->GetLossDetectionDelay(m_tcb);
+        NS_TEST_ASSERT_MSG_EQ(d,
+                              m_expectDefer ? MicroSeconds(17500) : Time(0),
+                              "Unexpected loss-detection deferral for this signal age");
+    }
+
+    void DoRun() override
+    {
+        m_tcb = MakeState();
+        m_v = MakeV2();
+        m_v->SetAttribute("ReorderDeferMaxSignalAge", DoubleValue(m_maxAge));
+        const Time t0 = Seconds(10);
+        Simulator::Schedule(t0 - MilliSeconds(100), &V6rSignalAgeTest::Rtt, this);
+        Simulator::Schedule(t0, &V6rSignalAgeTest::Signal, this);
+        Simulator::Schedule(t0 + MilliSeconds(m_askMs), &V6rSignalAgeTest::Ask, this);
+        Simulator::Run();
+        Simulator::Destroy();
+    }
+
+    double m_maxAge;
+    int64_t m_askMs;
+    bool m_expectDefer;
+    Ptr<TcpSocketState> m_tcb;
+    Ptr<V6rProbe> m_v;
+};
+
+/**
+ * v2 DeferSuppressesNewData: the congestion-control hook and the socket's
+ * available-window rule (TcpSocketBase::ComputeAvailableWindow) during a
+ * pending loss-detection deferral.  Window 100000 B, 60000 B in flight,
+ * 5000 B marked lost.
+ */
+class V6rHoldNewDataTest : public TestCase
+{
+  public:
+    V6rHoldNewDataTest()
+        : TestCase("V6RT v2: DeferSuppressesNewData holds new data only during a deferral")
+    {
+    }
+
+  private:
+    void DoRun() override
+    {
+        Ptr<V6rProbe> on = MakeV2();
+        Ptr<V6rProbe> off = MakeV2();
+        off->SetAttribute("DeferSuppressesNewData", BooleanValue(false));
+        Ptr<V6rProbe> v6 = CreateObject<V6rProbe>(); // ReorderWaitUndo=false
+        NS_TEST_ASSERT_MSG_EQ(on->HoldNewDataDuringLossDefer(), true, "v2 default holds");
+        NS_TEST_ASSERT_MSG_EQ(off->HoldNewDataDuringLossDefer(), false, "attribute off");
+        NS_TEST_ASSERT_MSG_EQ(v6->HoldNewDataDuringLossDefer(), false, "V6 never holds");
+
+        const uint32_t win = 100000;
+        const uint32_t inflight = 60000;
+        const uint32_t lost = 5000;
+        auto avail = [&](bool pending, Ptr<V6rProbe> cc) {
+            return TcpSocketBase::ComputeAvailableWindow(win,
+                                                         inflight,
+                                                         pending ? lost : 0,
+                                                         pending,
+                                                         pending && cc->HoldNewDataDuringLossDefer());
+        };
+        // No deferral pending: identical for every configuration.
+        NS_TEST_ASSERT_MSG_EQ(avail(false, on), 40000, "no deferral: window - inflight");
+        NS_TEST_ASSERT_MSG_EQ(avail(false, off), 40000, "no deferral: window - inflight");
+        NS_TEST_ASSERT_MSG_EQ(avail(false, v6), 40000, "no deferral: window - inflight");
+        // Deferral pending: v2 sends nothing; v1 keeps lost segments in flight.
+        NS_TEST_ASSERT_MSG_EQ(avail(true, on), 0, "v2: no new data during a deferral");
+        NS_TEST_ASSERT_MSG_EQ(avail(true, off), 35000, "v1: lost segments stay in flight");
+        // Plain rule edge cases.
+        NS_TEST_ASSERT_MSG_EQ(TcpSocketBase::ComputeAvailableWindow(win, 98000, 5000, true, false),
+                              0,
+                              "inflight + lost above the window");
+        NS_TEST_ASSERT_MSG_EQ(TcpSocketBase::ComputeAvailableWindow(win, 120000, 0, false, false),
+                              0,
+                              "inflight above the window");
+    }
+};
+
+/**
+ * v2 UndoRequiresHarpSignal.  Fast recovery entered at t0 = 10.0003 s (entry
+ * TSval 10000) with the hole at 1000 retransmitted at entry; at +40 ms the
+ * late original fills the hole (TSecr 9950 < entry): the undo applies only if
+ * the recovery is tracked.
+ *   mode NONE:   no HARP signal at all
+ *   mode SIGNAL: a HARP signal 20 ms before entry (valid at entry)
+ *   mode WAITED: min RTT 300 ms, signal at t0 - 260 ms, deferral asked at
+ *                t0 - 50 ms (age 210 ms <= 225 ms); at entry the signal is
+ *                older than the 250 ms handover window, so only "waited" holds
+ */
+class V6rUndoSignalTest : public TestCase
+{
+  public:
+    enum class Mode
+    {
+        NONE,
+        SIGNAL,
+        WAITED
+    };
+
+    V6rUndoSignalTest(std::string name, bool requireSignal, Mode mode, bool expectUndo)
+        : TestCase(name),
+          m_requireSignal(requireSignal),
+          m_mode(mode),
+          m_expectUndo(expectUndo)
+    {
+    }
+
+  private:
+    void Rtt()
+    {
+        SetRtt(m_v, m_tcb, MilliSeconds(300), MilliSeconds(330));
+    }
+
+    void Ack(bool withSignal)
+    {
+        m_v->ObserveAck(TsAck(1000, 9700, withSignal),
+                        m_tcb->m_segmentSize,
+                        m_tcb->GetCwndInSegments());
+    }
+
+    void Defer()
+    {
+        NS_TEST_ASSERT_MSG_GT(m_v->GetLossDetectionDelay(m_tcb),
+                              Time(0),
+                              "The deferral must be granted (signal age 210 ms <= 225 ms)");
+    }
+
+    void Enter()
+    {
+        m_tcb->m_congState = TcpSocketState::CA_RECOVERY;
+        m_v->GetSsThresh(m_tcb, m_tcb->m_bytesInFlight);
+        m_v->NotifyRetransmit(m_tcb, SequenceNumber32(1000), 1000);
+        NS_TEST_ASSERT_MSG_EQ(m_v->GetUndoRetxTracked(),
+                              m_expectUndo ? 1U : 0U,
+                              "Retransmissions are tracked only for an undo candidate");
+    }
+
+    void Fill()
+    {
+        m_v->ObserveAck(TsAck(5000, 9950), m_tcb->m_segmentSize, m_tcb->GetCwndInSegments());
+        uint32_t target = 0;
+        const bool updated = m_v->GetRecoveryTargetUpdate(m_tcb, target);
+        NS_TEST_ASSERT_MSG_EQ(updated, m_expectUndo, "Unexpected undo decision");
+        if (m_expectUndo)
+        {
+            NS_TEST_ASSERT_MSG_EQ(target, 100000, "Undo must restore the pre-recovery cwnd");
+        }
+    }
+
+    void DoRun() override
+    {
+        m_tcb = MakeState();
+        m_v = MakeV2();
+        m_v->SetAttribute("UndoRequiresHarpSignal", BooleanValue(m_requireSignal));
+        const Time t0 = Seconds(10) + MicroSeconds(300);
+        if (m_mode == Mode::NONE)
+        {
+            Simulator::Schedule(t0 - MilliSeconds(20), &V6rUndoSignalTest::Ack, this, false);
+        }
+        else if (m_mode == Mode::SIGNAL)
+        {
+            Simulator::Schedule(t0 - MilliSeconds(20), &V6rUndoSignalTest::Ack, this, true);
+        }
+        else
+        {
+            Simulator::Schedule(t0 - MilliSeconds(400), &V6rUndoSignalTest::Rtt, this);
+            Simulator::Schedule(t0 - MilliSeconds(260), &V6rUndoSignalTest::Ack, this, true);
+            Simulator::Schedule(t0 - MilliSeconds(50), &V6rUndoSignalTest::Defer, this);
+        }
+        Simulator::Schedule(t0, &V6rUndoSignalTest::Enter, this);
+        Simulator::Schedule(t0 + MilliSeconds(40), &V6rUndoSignalTest::Fill, this);
+        Simulator::Run();
+        Simulator::Destroy();
+    }
+
+    bool m_requireSignal;
+    Mode m_mode;
+    bool m_expectUndo;
+    Ptr<TcpSocketState> m_tcb;
+    Ptr<V6rProbe> m_v;
+};
+
 class TcpHarpCubicV6rTestSuite : public TestSuite
 {
   public:
@@ -800,6 +1048,52 @@ class TcpHarpCubicV6rTestSuite : public TestSuite
                                          false),
                     TestCase::Duration::QUICK);
         AddTestCase(new V6rSeqWrapTrackingTest(), TestCase::Duration::QUICK);
+        AddTestCase(new V6rSignalAgeTest("V6RT v2: hole 50 ms after the signal (<= 0.75 x 70 ms) "
+                                         "is deferred",
+                                         0.75,
+                                         50,
+                                         true),
+                    TestCase::Duration::QUICK);
+        AddTestCase(new V6rSignalAgeTest("V6RT v2: hole 55 ms after the signal (> 0.75 x 70 ms) "
+                                         "is not deferred",
+                                         0.75,
+                                         55,
+                                         false),
+                    TestCase::Duration::QUICK);
+        AddTestCase(new V6rSignalAgeTest("V6RT v2: hole at the signal time is deferred",
+                                         0.75,
+                                         0,
+                                         true),
+                    TestCase::Duration::QUICK);
+        AddTestCase(new V6rSignalAgeTest("V6RT v2: ReorderDeferMaxSignalAge <= 0 removes the "
+                                         "limit (v1)",
+                                         0.0,
+                                         200,
+                                         true),
+                    TestCase::Duration::QUICK);
+        AddTestCase(new V6rHoldNewDataTest(), TestCase::Duration::QUICK);
+        AddTestCase(new V6rUndoSignalTest("V6RT v2: recovery without HARP signal is not undone",
+                                          true,
+                                          V6rUndoSignalTest::Mode::NONE,
+                                          false),
+                    TestCase::Duration::QUICK);
+        AddTestCase(new V6rUndoSignalTest("V6RT v2: recovery with a valid HARP signal is undone",
+                                          true,
+                                          V6rUndoSignalTest::Mode::SIGNAL,
+                                          true),
+                    TestCase::Duration::QUICK);
+        AddTestCase(new V6rUndoSignalTest("V6RT v2: recovery after a deferral is undone even "
+                                          "when the signal has expired",
+                                          true,
+                                          V6rUndoSignalTest::Mode::WAITED,
+                                          true),
+                    TestCase::Duration::QUICK);
+        AddTestCase(new V6rUndoSignalTest("V6RT v2: UndoRequiresHarpSignal=false undoes a "
+                                          "recovery without signal (v1)",
+                                          false,
+                                          V6rUndoSignalTest::Mode::NONE,
+                                          true),
+                    TestCase::Duration::QUICK);
     }
 };
 
